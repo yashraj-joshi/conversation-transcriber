@@ -16,7 +16,11 @@ transcripts can be restored for 90 days.
 Specs: [001 record & transcribe](specs/001-record-transcribe-pwa/spec.md),
 [002 OpenRouter, model & vocabulary](specs/002-openrouter-transcription/spec.md),
 [003 upload a file](specs/003-upload-audio-file/spec.md),
-[004 delete/restore, AI titles](specs/004-transcript-delete-and-titles/spec.md).
+[004 delete/restore, AI titles](specs/004-transcript-delete-and-titles/spec.md),
+[005 playback, search, fast opening](specs/005-audio-playback-sync/spec.md).
+
+Reviews and ways of working: [recording safety review](docs/2026-12-15-recording-safety-review.md),
+[working rules](docs/self-improvement.md), [improving the rules](docs/recursive-self-improvement.md).
 
 ## How it works
 
@@ -27,8 +31,8 @@ Specs: [001 record & transcribe](specs/001-record-transcribe-pwa/spec.md),
    │
    ├─ sign in ───────────────────────────▶ Cognito (admin-created users only)
    ├─ POST /uploads (JWT) ───────────────▶ API Gateway ─▶ api Lambda ─▶ presigned POST (≤ 18 MB, audio/wav)
-   ├─ POST part ─────────────────────────▶ S3  audio/<id>/part-000.wav, part-001.wav, …
-   ├─ POST /recordings/{id}/complete ────▶ api Lambda ─▶ audio/<id>/manifest.json
+   ├─ POST part ─────────────────────────▶ S3  audio/<date>_<id>/part-000.wav, part-001.wav, …
+   ├─ POST /recordings/{id}/complete ────▶ api Lambda ─▶ audio/<date>_<id>/manifest.json
    │                                               │ S3 event
    │                                               ▼
    │                       transcriber Lambda ── reads model  ◀─ SSM /<project>/transcription-model
@@ -37,7 +41,9 @@ Specs: [001 record & transcribe](specs/001-record-transcribe-pwa/spec.md),
    │                                          ── 4 parts at a time ─▶ OpenRouter /api/v1/audio/transcriptions
    │                                          ── title + summary ─▶ OpenRouter chat (anthropic/claude-haiku-5.5)
    │                                          ── writes transcripts/YYYY-MM/…txt + status/<id>.json
+   │                                          ── writes timings/YYYY-MM/…json + recording.wav (all parts joined)
    ├─ GET status / months / transcripts ─▶ api Lambda (titles read from each transcript's header)
+   ├─ GET /transcript/audio ─────────────▶ api Lambda ─▶ 1-hour link; the browser streams recording.wav from S3
    └─ delete / restore ──────────────────▶ api Lambda: transcripts/… ⇄ trash/transcripts/… (purged after 90 days)
  CloudFront (HTTPS, CSP) ─▶ private S3 bucket with the static PWA (no build step)
 ```
@@ -50,14 +56,15 @@ recorders produce mp4/webm. OpenRouter takes audio as base64 JSON with a 25 MB p
 ## Repository layout
 
 ```text
-backend/src/        core.py (pure logic) · openrouter_client.py · api.py · transcriber.py
+backend/src/        core.py, timing.py, wav.py (pure logic) · openrouter_client.py · api.py · transcriber.py
 backend/tests/      unittest suites with in-memory S3/SSM/HTTP fakes (offline, no AWS SDK needed)
 config/             vocabulary.txt — the custom vocabulary (one term per line)
-frontend/           static PWA: index.html, app.js, recorder.js, importer.js, pcm-worklet.js, wav.js, store.js, auth.js, api.js, sw.js
-frontend/tests/     node --test suite (WAV/resampler) + headless-Chrome test (app page, file import)
+frontend/           static PWA: index.html, app.js, viewer.js, player.js, sync.js, library.js, recorder.js, importer.js, …
+frontend/tests/     node suites (WAV/resampler, transcript sync) + headless-Chrome tests (import, saved transcripts, full app flow)
 infra/              Terraform (S3, CloudFront, Cognito, API Gateway, Lambda, SSM)
-scripts/            set-openrouter-key.sh · set-model.sh · push-vocabulary.sh · retitle.sh · create-user.sh · make_icons.py
+scripts/            set-openrouter-key.sh · set-model.sh · push-vocabulary.sh · retitle.sh · upgrade-recordings.sh · create-user.sh · make_icons.py
 specs/              Spec Kit specs, plans, tasks
+docs/               reviews and working rules
 ```
 
 ## Prerequisites
@@ -74,8 +81,8 @@ specs/              Spec Kit specs, plans, tasks
 
 ```bash
 python3 -m unittest discover -s backend/tests -t backend/tests
-node --test frontend/tests/wav.test.mjs
-node frontend/tests/run-browser-test.mjs      # headless Chrome: app page loads + file-upload conversion
+node --test frontend/tests/wav.test.mjs frontend/tests/sync.test.mjs
+node frontend/tests/run-browser-test.mjs      # headless Chrome: file upload, saved transcripts, playback, recording failures
 terraform -chdir=infra fmt -check -recursive
 terraform -chdir=infra init -backend=false && terraform -chdir=infra validate
 ```
@@ -129,6 +136,25 @@ happens in memory. Converted WAV is about 115 MB per hour to upload, often more 
   Transcripts tab). That recording's raw audio is removed at the same time. Open it there and tap **Restore**
   to put it back in its month. Deleted transcripts are removed permanently 90 days after deletion.
 - **Hide** in "On this device" only clears that device's local history. It never deletes a transcript.
+
+### Listen and search
+
+Open a transcript to play its recording. The sentence being spoken is highlighted, and the player shows it with the
+one before and the one after, also while you drag the slider. Tap a sentence to hear it.
+
+- **Search:** type a word or phrase, then use the arrows to step through the matches. The audio jumps to each one.
+  The marks above the slider show where the matches are.
+- **Keyboard:** Space or `k` plays and pauses, the arrow keys skip 10 seconds, and `/` opens the search.
+- **Saved on the device:** transcripts you opened, plus the five newest of the month you are viewing, open at once and
+  work offline. Audio is never saved and needs a connection. Signing out removes everything saved this way.
+- **Older recordings** need one upgrade for dated folder names, playback and sentence times. Run it with no options to
+  see what it would do and cost; transcripts are not changed.
+
+  ```bash
+  ./scripts/upgrade-recordings.sh             # preview
+  ./scripts/upgrade-recordings.sh --rename    # dated folder names (free)
+  ./scripts/upgrade-recordings.sh --timings   # playback and sentence times (about US$0.10 per hour of audio)
+  ```
 
 ## 5. Change the transcription model
 
@@ -200,7 +226,7 @@ python3 -m http.server -d frontend 8000              # open http://localhost:800
 | Privacy routing | `openrouter_data_collection` (tfvars) | `deny` (only providers that don't store/train on audio) |
 | Speaker labels | `speaker_labels` (tfvars) | `false` |
 | Parallel requests | `transcribe_parallelism` | 4 |
-| Raw audio retention | `audio_retention_days` | 30 days (transcripts are kept) |
+| Raw audio retention | `audio_retention_days` | 365 days (transcripts are kept) |
 | Region / name | `region`, `project` | `us-east-1`, `conversation-transcriber` |
 
 ## Costs (approximate, November 2026)
@@ -211,8 +237,10 @@ python3 -m http.server -d frontend 8000              # open http://localhost:800
   header shows the cost reported by OpenRouter.
 - **Titles and summaries:** Claude Haiku 5.5 costs about US$0.001 per hour of audio ($0.10/M input,
   $0.50/M output tokens).
-- **Storage:** WAV is about 115 MB per hour. Raw audio is deleted after 30 days, so a heavy month is about
-  1–2 GB, roughly US$0.03.
+- **Storage:** WAV is about 115 MB per hour and is stored twice: as parts, and joined for playback. Both are
+  deleted after 1 year. At 1–2 GB of new audio a month, storage levels off at about 24–48 GB, roughly
+  US$0.55–1.10 per month.
+- **Playback:** about 115 MB of data per hour listened, within AWS's free transfer allowance at personal scale.
 - **Mobile data:** about 115 MB per hour of recording. Uploads run in the background during recording.
 
 ## Limits
@@ -233,6 +261,8 @@ python3 -m http.server -d frontend 8000              # open http://localhost:800
   CloudFront, which sends a strict CSP and a `Permissions-Policy` that allows only the microphone.
 - Every API route requires a Cognito JWT. Self sign-up is disabled, and users are created with
   `scripts/create-user.sh`.
+- Audio plays through a link to that one file, which stops working after an hour. Transcripts saved in the browser
+  can't be read by other websites (a browser extension with access to this site could), and are removed at sign-out.
 - The OpenRouter key lives only in SSM SecureString. It is not in code, Terraform state or Lambda
   environment variables.
 - Uploads are bounded: 18 MB per part, `audio/wav|mpeg|flac` only, 36 parts, 3 hours, and the API is

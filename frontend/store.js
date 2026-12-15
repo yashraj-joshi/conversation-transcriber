@@ -22,7 +22,7 @@ function done(tx) {
 
 export function open() {
   if (!dbPromise) {
-    dbPromise = new Promise((resolve, reject) => {
+    const opening = new Promise((resolve, reject) => {
       const r = indexedDB.open(DB_NAME, DB_VERSION);
       r.onupgradeneeded = () => {
         const db = r.result;
@@ -30,16 +30,34 @@ export function open() {
         db.createObjectStore('parts', { keyPath: ['recordingId', 'index'] });
         db.createObjectStore('chunks', { keyPath: ['recordingId', 'partIndex', 'seq'] });
       };
-      r.onsuccess = () => resolve(r.result);
+      r.onsuccess = () => {
+        r.result.onclose = () => { if (dbPromise === opening) dbPromise = null; };
+        resolve(r.result);
+      };
       r.onerror = () => reject(r.error);
     });
+    dbPromise = opening;
+    opening.catch(() => { if (dbPromise === opening) dbPromise = null; });
   }
   return dbPromise;
 }
 
+/** Start a transaction. Safari can lose the connection while the app is running, so reopen it once if needed. */
+async function begin(stores, mode) {
+  const using = open();
+  const db = await using;
+  try {
+    return db.transaction(stores, mode);
+  } catch (err) {
+    console.warn('[store] reopening', err);
+    if (dbPromise === using) dbPromise = null;
+    try { db.close(); } catch { /* already gone */ }
+    return (await open()).transaction(stores, mode);
+  }
+}
+
 async function store(name, mode = 'readonly') {
-  const db = await open();
-  const tx = db.transaction(name, mode);
+  const tx = await begin(name, mode);
   return { tx, os: tx.objectStore(name) };
 }
 
@@ -67,8 +85,7 @@ export async function listRecordings() {
 }
 
 export async function updateRecording(id, patch) {
-  const db = await open();
-  const tx = db.transaction('recordings', 'readwrite');
+  const tx = await begin('recordings', 'readwrite');
   const os = tx.objectStore('recordings');
   const rec = await req(os.get(id));
   if (rec) os.put({ ...rec, ...patch });
@@ -77,8 +94,7 @@ export async function updateRecording(id, patch) {
 }
 
 export async function deleteRecording(id) {
-  const db = await open();
-  const tx = db.transaction(['recordings', 'parts', 'chunks'], 'readwrite');
+  const tx = await begin(['recordings', 'parts', 'chunks'], 'readwrite');
   tx.objectStore('recordings').delete(id);
   tx.objectStore('parts').delete(partRange(id));
   tx.objectStore('chunks').delete(chunkRange(id));
@@ -101,15 +117,14 @@ export async function chunkPartIndexes(recordingId) {
 /** Combine a part's chunks into one WAV part, delete the chunks, and record progress, atomically.
  *  Returns the number of samples in the part (0 if there were no chunks). */
 export async function assemblePart(recordingId, partIndex) {
-  const db = await open();
-  const read = db.transaction('chunks', 'readonly');
+  const read = await begin('chunks', 'readonly');
   const chunks = await req(read.objectStore('chunks').getAll(chunkRange(recordingId, partIndex)));
   if (chunks.length === 0) return 0;
   chunks.sort((a, b) => a.seq - b.seq);
   const samples = chunks.reduce((n, c) => n + c.data.byteLength / 2, 0);
   const wav = encodeWav(chunks.map((c) => c.data));
 
-  const tx = db.transaction(['parts', 'chunks', 'recordings'], 'readwrite');
+  const tx = await begin(['parts', 'chunks', 'recordings'], 'readwrite');
   tx.objectStore('parts').put({ recordingId, index: partIndex, data: wav, contentType: 'audio/wav', samples });
   tx.objectStore('chunks').delete(chunkRange(recordingId, partIndex));
   const recs = tx.objectStore('recordings');
@@ -126,6 +141,11 @@ export async function assemblePart(recordingId, partIndex) {
   };
   await done(tx);
   return samples;
+}
+
+/** Turn whatever is still in chunks into parts (after a crash, or when a part couldn't be put together). */
+export async function assembleLeftovers(recordingId) {
+  for (const index of await chunkPartIndexes(recordingId)) await assemblePart(recordingId, index);
 }
 
 /** Store a finished WAV part directly (file uploads, spec 003). */

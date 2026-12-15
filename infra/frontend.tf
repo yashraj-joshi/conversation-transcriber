@@ -39,7 +39,7 @@ resource "aws_cloudfront_origin_access_control" "web" {
 locals {
   # The API host is a region wildcard: the API's CORS already references CloudFront, so naming the exact
   # API endpoint here would create a dependency cycle.
-  s3_post_origins = "https://${local.data_bucket}.s3.amazonaws.com https://${local.data_bucket}.s3.${var.region}.amazonaws.com"
+  data_bucket_origins = "https://${local.data_bucket}.s3.amazonaws.com https://${local.data_bucket}.s3.${var.region}.amazonaws.com"
   csp = join("; ", [
     "default-src 'self'",
     "script-src 'self'",
@@ -48,8 +48,8 @@ locals {
     "font-src 'self'",
     "manifest-src 'self'",
     "worker-src 'self'",
-    "connect-src 'self' https://*.execute-api.${var.region}.amazonaws.com https://cognito-idp.${var.region}.amazonaws.com ${local.s3_post_origins}",
-    "media-src 'self' blob:",
+    "connect-src 'self' https://*.execute-api.${var.region}.amazonaws.com https://cognito-idp.${var.region}.amazonaws.com ${local.data_bucket_origins}",
+    "media-src 'self' blob: ${local.data_bucket_origins}",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 import core
@@ -16,6 +17,7 @@ log = logging.getLogger()
 log.setLevel(logging.INFO)
 
 PRESIGN_EXPIRES = 900  # 15 minutes
+PLAYBACK_EXPIRES = 3600  # 1 hour (spec 005 FR-009)
 
 
 @dataclass
@@ -23,6 +25,7 @@ class Deps:
     s3: Any
     bucket: str
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+    retention_days: int = 365
 
 
 class HttpError(Exception):
@@ -116,14 +119,19 @@ def complete_recording(deps: Deps, event):
     if status and status.get("state") == "done":
         return 200, status
 
-    keys = [o["Key"] for o in _list_keys(deps, f"audio/{rid}/part-")]
+    # Dated folder (005), else the old one. The app never splits a recording across both.
+    folder = core.recording_folder(rid, core.parse_started_at(req["startedAt"]), req["tzOffsetMinutes"])
+    keys = [o["Key"] for o in _list_keys(deps, f"audio/{folder}/part-")]
+    if not keys:
+        folder = rid
+        keys = [o["Key"] for o in _list_keys(deps, f"audio/{folder}/part-")]
     parts, missing = core.match_parts(keys, req["partCount"])
     if missing:
         raise HttpError(409, "some audio parts have not been uploaded", {"missing": missing})
 
     sub = str(_claims(event).get("sub", "unknown"))
     manifest = core.build_manifest(rid, req, parts, sub, now)
-    deps.s3.put_object(Bucket=deps.bucket, Key=core.manifest_key(rid),
+    deps.s3.put_object(Bucket=deps.bucket, Key=core.manifest_key(folder),
                        Body=json.dumps(manifest).encode("utf-8"), ContentType="application/json")
     return 202, {"recordingId": rid, "state": "transcribing", "updatedAt": core.iso_now(now)}
 
@@ -185,15 +193,87 @@ def list_transcripts(deps: Deps, event):
     return 200, {"month": month, "items": _with_titles(deps, items)}
 
 
-def get_transcript(deps: Deps, event):
-    key = core.validate_readable_key((event.get("queryStringParameters") or {}).get("key"))
+def _read(deps: Deps, key: str):
+    """(bytes, object) or (None, None) if the key doesn't exist."""
     try:
         obj = deps.s3.get_object(Bucket=deps.bucket, Key=key)
+        return obj["Body"].read(), obj
+    except Exception as exc:
+        if _missing(exc):
+            return None, None
+        raise
+
+
+def _find_audio(deps: Deps, key: str, recording_id):
+    """(key, stored at) of a transcript's joined audio, or (None, None). Deleted transcripts have none."""
+    if key.startswith(core.TRASH_PREFIX):
+        return None, None
+    try:
+        folders = core.transcript_folders(key, core.validate_recording_id(recording_id))
+    except core.ValidationError:
+        return None, None
+    for folder in folders:
+        audio = core.joined_audio_key(folder)
+        try:
+            return audio, deps.s3.head_object(Bucket=deps.bucket, Key=audio)["LastModified"]
+        except Exception as exc:
+            if not _missing(exc):
+                raise
+    return None, None
+
+
+def _audio_state(deps: Deps, key: str, stored_at, timing) -> dict:
+    if stored_at:
+        return {"state": "available", "removesAt": core.iso_now(core.audio_removal_date(stored_at, deps.retention_days))}
+    if timing and timing.get("audioStoredAt") and not key.startswith(core.TRASH_PREFIX):
+        removed = core.audio_removal_date(core.parse_started_at(timing["audioStoredAt"]), deps.retention_days)
+        if removed <= deps.now():
+            return {"state": "expired", "removesAt": core.iso_now(removed)}
+    return {"state": "none", "removesAt": None}
+
+
+def get_transcript(deps: Deps, event):
+    query = event.get("queryStringParameters") or {}
+    key = core.validate_readable_key(query.get("key"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        timing_read = pool.submit(_read, deps, core.timing_key(key))
+        text, obj = _read(deps, key)
+        raw_timing, timing_obj = timing_read.result()
+    if text is None:
+        raise HttpError(404, "transcript not found")
+    timing = None
+    if raw_timing is not None:
+        try:
+            timing = json.loads(raw_timing)
+        except ValueError:
+            log.warning("unreadable timings for %s", key)
+    _, stored_at = _find_audio(deps, key, (obj.get("Metadata") or {}).get("recording-id"))
+    audio = _audio_state(deps, key, stored_at, timing)
+    version = hashlib.sha256(json.dumps(
+        [obj["ETag"], timing_obj["ETag"] if timing_obj else None, audio]).encode()).hexdigest()[:32]
+    if query.get("version") == version:
+        return 200, {"key": key, "version": version, "notModified": True}
+    return 200, {"key": key, "version": version, "text": text.decode("utf-8", "replace"),
+                 "timing": timing, "audio": audio}
+
+
+def get_transcript_audio(deps: Deps, event):
+    """A 1-hour link to one recording (spec 005 FR-009)."""
+    key = core.validate_transcript_key((event.get("queryStringParameters") or {}).get("key"))
+    try:
+        head = deps.s3.head_object(Bucket=deps.bucket, Key=key)
     except Exception as exc:
         if _missing(exc):
             raise HttpError(404, "transcript not found") from exc
         raise
-    return 200, {"key": key, "text": obj["Body"].read().decode("utf-8", "replace")}
+    audio, _ = _find_audio(deps, key, (head.get("Metadata") or {}).get("recording-id"))
+    if not audio:
+        raise HttpError(404, "no audio for this transcript")
+    url = deps.s3.generate_presigned_url(
+        "get_object", ExpiresIn=PLAYBACK_EXPIRES,
+        Params={"Bucket": deps.bucket, "Key": audio, "ResponseContentType": "audio/wav",
+                "ResponseCacheControl": "private, no-store"})
+    return 200, {"url": url, "expiresAt": core.iso_now(deps.now() + timedelta(seconds=PLAYBACK_EXPIRES))}
 
 
 def _exists(deps: Deps, key: str) -> bool:
@@ -204,6 +284,18 @@ def _exists(deps: Deps, key: str) -> bool:
         if _missing(exc):
             return False
         raise
+
+
+def _move(deps: Deps, source: str, target: str) -> None:
+    deps.s3.copy_object(Bucket=deps.bucket, Key=target, CopySource={"Bucket": deps.bucket, "Key": source},
+                        MetadataDirective="COPY")
+    deps.s3.delete_object(Bucket=deps.bucket, Key=source)
+
+
+def _move_timing(deps: Deps, source: str, target: str) -> None:
+    """Sentence times follow their transcript (spec 005 FR-013). Transcripts made before 005 may have none."""
+    if _exists(deps, core.timing_key(source)):
+        _move(deps, core.timing_key(source), core.timing_key(target))
 
 
 def _delete_prefix(deps: Deps, prefix: str) -> int:
@@ -223,14 +315,14 @@ def delete_transcript(deps: Deps, event):
             raise HttpError(404, "transcript not found") from exc
         raise
     trash = core.trash_key(key)
-    deps.s3.copy_object(Bucket=deps.bucket, Key=trash, CopySource={"Bucket": deps.bucket, "Key": key},
-                        MetadataDirective="COPY")
-    deps.s3.delete_object(Bucket=deps.bucket, Key=key)
+    _move_timing(deps, key, trash)
+    _move(deps, key, trash)
     rid = (head.get("Metadata") or {}).get("recording-id")
     removed = 0
     try:
         rid = core.validate_recording_id(rid)
-        removed = _delete_prefix(deps, f"audio/{rid}/") + _delete_prefix(deps, f"work/{rid}/")
+        removed = sum(_delete_prefix(deps, f"{area}/{folder}/")
+                      for folder in core.transcript_folders(key, rid) for area in ("audio", "work"))
     except core.ValidationError:
         rid = None
     now = deps.now()
@@ -263,9 +355,8 @@ def restore_transcript(deps: Deps, event):
         raise HttpError(404, "deleted transcript not found")
     if _exists(deps, original):
         raise HttpError(409, "a transcript with the same name already exists")
-    deps.s3.copy_object(Bucket=deps.bucket, Key=original, CopySource={"Bucket": deps.bucket, "Key": trash},
-                        MetadataDirective="COPY")
-    deps.s3.delete_object(Bucket=deps.bucket, Key=trash)
+    _move_timing(deps, trash, original)
+    _move(deps, trash, original)
     return 200, {"key": original}
 
 
@@ -276,6 +367,7 @@ ROUTES = {
     "GET /transcripts/months": list_months,
     "GET /transcripts": list_transcripts,
     "GET /transcript": get_transcript,
+    "GET /transcript/audio": get_transcript_audio,
     "POST /transcripts/delete": delete_transcript,
     "GET /transcripts/deleted": list_deleted,
     "POST /transcripts/restore": restore_transcript,
@@ -287,10 +379,13 @@ def _default_deps() -> Deps:
     from botocore.config import Config
 
     s3 = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
-    return Deps(s3=s3, bucket=os.environ["DATA_BUCKET"])
+    return Deps(s3=s3, bucket=os.environ["DATA_BUCKET"],
+                retention_days=int(os.environ.get("AUDIO_RETENTION_DAYS", "365")))
 
 
-_deps = None
+# In Lambda, load the AWS SDK while the module loads instead of inside the first request, which made that
+# request take about 3 s (005 research R8). Tests inject fakes and need no SDK.
+_deps = _default_deps() if os.environ.get("AWS_LAMBDA_FUNCTION_NAME") else None
 
 
 def handler(event, context, deps: Deps | None = None):

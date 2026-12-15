@@ -8,6 +8,8 @@ import api
 import core
 
 RID = "3f2c9a1b-1234-4abc-8def-0123456789ab"
+FOLDER = f"2026-11-11_14-30-05_{RID}"
+TRANSCRIPT = "transcripts/2026-11/2026-11-11_14-30-05_3f2c9a1b.txt"
 NOW = datetime(2026, 11, 11, 23, 0, 0, tzinfo=timezone.utc)
 
 
@@ -70,6 +72,67 @@ class CompleteTests(unittest.TestCase):
         code, body = call(s3, "POST /recordings/{id}/complete", COMPLETE, path={"id": RID})
         self.assertEqual((code, body["state"]), (200, "done"))
         self.assertNotIn(core.manifest_key(RID), s3.objects)
+
+
+    def test_dated_folder(self):
+        s3 = FakeS3()
+        upload = {"recordingId": RID, "index": 0, "contentType": "audio/wav",
+                  "startedAt": COMPLETE["startedAt"], "tzOffsetMinutes": -480}
+        code, body = call(s3, "POST /uploads", upload)
+        self.assertEqual((code, body["key"]), (200, f"audio/{FOLDER}/part-000.wav"))
+        self.assertEqual(call(s3, "POST /uploads", {**upload, "tzOffsetMinutes": None})[0], 400)
+        s3.put_object(Bucket="b", Key=body["key"], Body=b"a")
+        code, body = call(s3, "POST /recordings/{id}/complete", COMPLETE, path={"id": RID})
+        self.assertEqual((code, body["missing"]), (409, [1]))
+        s3.put_object(Bucket="b", Key=core.part_key(FOLDER, 1, "wav"), Body=b"a")
+        self.assertEqual(call(s3, "POST /recordings/{id}/complete", COMPLETE, path={"id": RID})[0], 202)
+        core.validate_manifest(json.loads(s3.objects[core.manifest_key(FOLDER)]))
+
+
+class PlaybackTests(unittest.TestCase):
+    """Spec 005: timings, audio state, versions and links."""
+
+    def seed(self, folder=FOLDER, timing=True):
+        s3 = FakeS3()
+        s3.put_object(Bucket="b", Key=TRANSCRIPT, Body=b"Recorded: x\n\nHi.", Metadata={"recording-id": RID})
+        if folder:
+            s3.put_object(Bucket="b", Key=core.joined_audio_key(folder), Body=b"wav")
+        if timing:
+            s3.put_object(Bucket="b", Key=core.timing_key(TRANSCRIPT),
+                          Body=json.dumps({"v": 1, "sentences": [], "audioStoredAt": "2025-11-01T10:00:00Z"}))
+        return s3
+
+    def get(self, s3, key=TRANSCRIPT, **query):
+        return call(s3, "GET /transcript", query={"key": key, **query})[1]
+
+    def test_everything_in_one_response(self):
+        for folder in (FOLDER, RID):  # dated, and not renamed yet
+            body = self.get(self.seed(folder))
+            self.assertEqual((body["text"], body["timing"]["v"]), ("Recorded: x\n\nHi.", 1))
+            self.assertEqual(body["audio"], {"state": "available", "removesAt": "2027-11-15T00:00:00Z"})
+
+    def test_audio_states(self):
+        self.assertEqual(self.get(self.seed(None))["audio"], {"state": "expired", "removesAt": "2026-11-02T00:00:00Z"})
+        body = self.get(self.seed(None, timing=False))
+        self.assertEqual((body["audio"]["state"], body["timing"]), ("none", None))
+
+    def test_version(self):
+        s3 = self.seed()
+        version = self.get(s3)["version"]
+        self.assertEqual(self.get(s3, version=version), {"key": TRANSCRIPT, "version": version, "notModified": True})
+        del s3.objects[core.joined_audio_key(FOLDER)]
+        changed = self.get(s3, version=version)
+        self.assertIn("text", changed)
+        self.assertNotEqual(changed["version"], version)
+
+    def test_link(self):
+        code, body = call(self.seed(), "GET /transcript/audio", query={"key": TRANSCRIPT})
+        self.assertEqual((code, body["expiresAt"]), (200, "2026-11-12T00:00:00Z"))
+        self.assertIn(f"audio/{FOLDER}/recording.wav", body["url"])
+        self.assertIn("Expires=3600", body["url"])
+        for key, code in [("trash/" + TRANSCRIPT, 400), ("audio/x", 400), (TRANSCRIPT.replace("05", "06"), 404)]:
+            self.assertEqual(call(self.seed(), "GET /transcript/audio", query={"key": key})[0], code)
+        self.assertEqual(call(self.seed(None), "GET /transcript/audio", query={"key": TRANSCRIPT})[0], 404)
 
 
 class ReadTests(unittest.TestCase):

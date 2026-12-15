@@ -7,6 +7,7 @@ import fakes
 from fakes import FakeS3, FakeSSM, FakeTranscriber
 import core
 import transcriber
+import wav
 from openrouter_client import OpenRouterError
 
 RID = "3f2c9a1b-1234-4abc-8def-0123456789ab"
@@ -118,7 +119,7 @@ class TranscriberTests(unittest.TestCase):
         transcriber.handler(event(), None, deps)
         self.assertEqual(self.status(s3)["state"], "done")
         self.assertEqual(len(fake.payloads), 2)
-        self.assertEqual(fake.payloads[1]["response_format"], "json")
+        self.assertEqual(fake.payloads[1]["timestamp_granularities"], ["segment", "word"])  # times are kept
         self.assertIn("text 0", s3.objects[TRANSCRIPT].decode())
 
     def test_both_optional_features_dropped_in_order(self):
@@ -268,6 +269,141 @@ class TranscriberTests(unittest.TestCase):
         ev = {"Records": [{"s3": {"object": {"key": core.manifest_key(RID).replace("/", "%2F")}}}]}
         transcriber.handler(ev, None, deps)
         self.assertEqual(self.status(s3)["state"], "done")
+
+
+FOLDER = f"2026-11-11_14-30-05_{RID}"
+TIMING = "timings/2026-11/2026-11-11_14-30-05_3f2c9a1b.json"
+
+
+def timed(payload):
+    """Two words a second, from 1 s into the part."""
+    n = len(base64.b64decode(payload["input_audio"]["data"]))
+    words = f"Part of {n} bytes. Next one here.".split()
+    return {"text": " ".join(words), "usage": {"cost": 0.001, "seconds": 300},
+            "words": [{"word": w, "start": 1 + i / 2, "end": 1.4 + i / 2} for i, w in enumerate(words)]}
+
+
+def seed_wav(s3, seconds=(300.032, 2), folder=FOLDER, missing=()):
+    parts = []
+    for i, sec in enumerate(seconds):
+        key = core.part_key(folder, i, "wav")
+        size = round(sec * 32000)
+        if i not in missing:
+            s3.put_object(Bucket="b", Key=key, Body=wav.header(size) + bytes([i + 1]) * size)
+        parts.append({"index": i, "key": key, "contentType": "audio/wav"})
+    req = core.validate_complete_request({"startedAt": "2026-11-11T22:30:05Z", "tzOffsetMinutes": -480,
+                                          "durationSeconds": 302, "partCount": len(seconds)}, NOW)
+    s3.put_object(Bucket="b", Key=core.manifest_key(folder),
+                  Body=json.dumps(core.build_manifest(RID, req, parts, "sub", NOW)).encode())
+    return {"Records": [{"s3": {"object": {"key": core.manifest_key(folder)}}}]}
+
+
+class PlaybackTests(unittest.TestCase):
+    """Spec 005: sentence times, joined audio, and upgrading old recordings."""
+
+    def test_new_recording_gets_times_and_joined_audio(self):
+        s3 = FakeS3()
+        ev = seed_wav(s3)
+        deps, fake, _ = make_deps(s3, timed, diarize=False)
+        transcriber.handler(ev, None, deps)
+        self.assertEqual(json.loads(s3.objects[core.status_key(RID)])["state"], "done")
+        self.assertIn(f"work/{FOLDER}/part-000.json", s3.objects)
+        self.assertEqual(fake.payloads[0]["timestamp_granularities"], ["segment", "word"])
+
+        joined = s3.objects[f"audio/{FOLDER}/recording.wav"]
+        size = round(300.032 * 32000) + 2 * 32000
+        self.assertEqual(joined[:44], wav.header(size))
+        self.assertEqual(len(joined), 44 + size)
+        self.assertEqual((joined[44], joined[-1]), (1, 2))
+
+        doc = json.loads(s3.objects[TIMING])
+        body = core.split_transcript(s3.objects[TRANSCRIPT].decode())[1]
+        self.assertEqual(doc["bodyLength"], len(body))
+        self.assertAlmostEqual(doc["durationSeconds"], 302.032)
+        self.assertEqual([body[a:b] for a, b, *_ in doc["sentences"]][1::2], ["Next one here.", "Next one here."])
+        self.assertEqual(doc["sentences"][2][2], 301.03)  # 300.032 + 1, not 301: pieces are longer than 300 s
+        self.assertEqual({s[4] for s in doc["sentences"]}, {0})
+
+    def test_playback_failure_keeps_transcript(self):
+        for fail in [("upload_part_copy", "recording.wav"), ("put_object", "timings/")]:
+            s3 = FakeS3()
+            ev = seed_wav(s3, seconds=(300, 300))
+            s3.fail_on = fail
+            deps, _, _ = make_deps(s3, timed, diarize=False)
+            transcriber.handler(ev, None, deps)
+            self.assertEqual(json.loads(s3.objects[core.status_key(RID)])["state"], "done")
+            self.assertIn(TRANSCRIPT, s3.objects)
+            self.assertEqual(s3.uploads, {})  # nothing half-finished left behind
+
+    def test_word_times_rejected(self):
+        # A model that names the problem keeps its vocabulary; an unclear 400 drops features in order.
+        for message, calls, vocabulary in [("verbose_json is not supported", 2, "Vocabulary: 1 terms"),
+                                           ("bad request", 3, "Vocabulary: not applied")]:
+            s3 = FakeS3()
+            ev = seed_wav(s3, seconds=(10,))
+            s3.put_object(Bucket="b", Key="config/vocabulary.txt", Body=b"FastAPI")
+
+            def responder(payload, message=message):
+                if payload["response_format"] == "verbose_json":
+                    raise OpenRouterError(400, message)
+                return {"text": "One here. Two here."}
+
+            deps, fake, _ = make_deps(s3, responder, diarize=False)
+            transcriber.handler(ev, None, deps)
+            self.assertEqual(len(fake.payloads), calls)
+            self.assertIn(vocabulary, s3.objects[TRANSCRIPT].decode())
+            self.assertEqual([s[4] for s in json.loads(s3.objects[TIMING])["sentences"]], [1, 1])  # estimated
+
+    def test_renamed_recording_with_expired_status_is_not_billed_again(self):
+        s3 = FakeS3()
+        ev = seed_wav(s3)
+        s3.put_object(Bucket="b", Key=TRANSCRIPT, Body=b"Recorded: x\n\nSaved.\n")
+        deps, fake, _ = make_deps(s3, timed)
+        transcriber.handler(ev, None, deps)
+        self.assertEqual(fake.payloads, [])
+        self.assertEqual(s3.objects[TRANSCRIPT], b"Recorded: x\n\nSaved.\n")
+
+    def old_recording(self, s3, text, **kwargs):
+        seed_wav(s3, folder=RID, **kwargs)
+        s3.put_object(Bucket="b", Key=TRANSCRIPT, Body=f"AI title: T\nRecorded: x\n\n{text}\n",
+                      Metadata={"recording-id": RID})
+        return {"action": "add-timings", "key": TRANSCRIPT}
+
+    def test_add_timings_keeps_the_transcript(self):
+        s3 = FakeS3()
+        ev = self.old_recording(s3, "Part of some bites. Next one here!", seconds=(4,))
+        s3.put_object(Bucket="b", Key=core.work_key(RID, 0),
+                      Body=json.dumps({"index": 0, "model": "m", "text": "Part of some bites. Next one here!"}))
+        before = s3.objects[TRANSCRIPT]
+        deps, fake, _ = make_deps(s3, timed, diarize=False)
+        out = transcriber.handler(ev, None, deps)
+        self.assertEqual((out["state"], out["sentences"], out["approximate"], out["cost"]), ("done", 2, 0, 0.001))
+        self.assertEqual(s3.objects[TRANSCRIPT], before)
+        self.assertEqual(json.loads(s3.objects[core.work_key(RID, 0)])["text"], "Part of some bites. Next one here!")
+        self.assertIn(f"audio/{RID}/recording.wav", s3.objects)
+        self.assertEqual(json.loads(s3.objects[TIMING])["sentences"][1][2], 3.0)
+
+        self.assertEqual(transcriber.handler(ev, None, deps)["state"], "skipped")
+        del s3.objects[TIMING]  # paid results are cached, so a second pass is free
+        self.assertEqual(transcriber.handler(ev, None, deps)["cost"], 0)
+        self.assertEqual(len(fake.payloads), 1)
+
+    def test_add_timings_with_a_missing_piece(self):
+        s3 = FakeS3()
+        ev = self.old_recording(s3, "Part of it. Next one here.", seconds=(300, 300, 2), missing=(1,))
+        deps, _, _ = make_deps(s3, timed, diarize=False)
+        self.assertEqual(transcriber.handler(ev, None, deps)["state"], "done")
+        doc = json.loads(s3.objects[TIMING])
+        self.assertEqual((doc["gaps"], doc["durationSeconds"]), ([[300.0, 600.0]], 602.0))
+        joined = s3.objects[f"audio/{RID}/recording.wav"]
+        self.assertEqual((joined[44 + 400 * 32000], joined[-1]), (0, 3))
+
+    def test_add_timings_without_audio_or_with_an_error(self):
+        s3 = FakeS3()
+        s3.put_object(Bucket="b", Key=TRANSCRIPT, Body=b"H: x\n\nHi.", Metadata={"recording-id": RID})
+        deps, _, _ = make_deps(s3, timed)
+        self.assertEqual(transcriber.handler({"action": "add-timings", "key": TRANSCRIPT}, None, deps)["state"], "skipped")
+        self.assertEqual(transcriber.handler({"action": "add-timings", "key": "../x"}, None, deps)["state"], "failed")
 
 
 if __name__ == "__main__":

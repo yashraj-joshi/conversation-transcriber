@@ -115,6 +115,23 @@ class TrashApiTests(unittest.TestCase):
         self.assertEqual(s3.metadata[KEY]["recording-id"], RID)
         self.assertEqual(call(s3, "GET /transcripts/deleted")[1]["items"], [])
 
+    def test_dated_folder_and_timings_follow_the_transcript(self):  # spec 005
+        s3 = self.seed()
+        folder = f"2026-11-11_14-30-05_{RID}"
+        timing = core.timing_key(KEY)
+        for k in [f"audio/{folder}/part-000.wav", f"audio/{folder}/recording.wav", f"work/{folder}/part-000.json"]:
+            s3.put_object(Bucket="b", Key=k, Body=b"x")
+        s3.put_object(Bucket="b", Key=timing, Body=b'{"v": 1}')
+        self.assertEqual(call(s3, "POST /transcripts/delete", {"key": KEY})[1]["removedAudioObjects"], 6)
+        self.assertFalse([k for k in s3.objects if RID in k])
+        self.assertNotIn(timing, s3.objects)
+        body = call(s3, "GET /transcript", query={"key": "trash/" + KEY})[1]
+        self.assertEqual((body["timing"], body["audio"]["state"]), ({"v": 1}, "none"))
+        self.assertEqual(len(call(s3, "GET /transcripts/deleted")[1]["items"]), 1)
+        call(s3, "POST /transcripts/restore", {"key": "trash/" + KEY})
+        self.assertEqual(s3.objects[timing], b'{"v": 1}')
+        self.assertFalse([k for k in s3.objects if k.startswith("trash/")])
+
     def test_restore_conflict_and_errors(self):
         s3 = self.seed()
         call(s3, "POST /transcripts/delete", {"key": KEY})

@@ -37,6 +37,7 @@ locals {
     "GET /transcripts/months",
     "GET /transcripts",
     "GET /transcript",
+    "GET /transcript/audio",
     "POST /transcripts/delete",
     "GET /transcripts/deleted",
     "POST /transcripts/restore",

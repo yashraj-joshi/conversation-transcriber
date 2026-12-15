@@ -53,7 +53,7 @@ variable "transcribe_parallelism" {
 variable "audio_retention_days" {
   description = "Days to keep raw audio (and per-part results) before automatic deletion."
   type        = number
-  default     = 30
+  default     = 365
 }
 
 variable "log_retention_days" {

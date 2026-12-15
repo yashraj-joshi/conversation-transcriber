@@ -109,7 +109,45 @@
           <h2 class="tx-title" id="tx-title">Select a transcript</h2>
           <p class="tx-meta" id="tx-meta"></p>
           <p class="tx-summary" id="tx-summary" hidden></p>
-          <pre class="tx-text" id="tx-text"></pre>
+          <details class="tx-details" id="tx-details" hidden>
+            <summary>Recording details</summary>
+            <pre id="tx-header"></pre>
+          </details>
+          <form class="tx-search" id="tx-search" role="search" hidden>
+            <input type="search" id="tx-query" placeholder="Search this transcript" aria-label="Search this transcript"
+                   autocomplete="off" autocapitalize="off" enterkeyhint="search">
+            <span class="tx-found" id="tx-found" role="status"></span>
+            <button type="button" class="btn small" id="tx-prev" aria-label="Previous match" disabled>&uarr;</button>
+            <button type="submit" class="btn small" id="tx-next" aria-label="Next match" disabled>&darr;</button>
+          </form>
+          <div class="tx-text" id="tx-text"></div>
+          <section class="player" id="player" aria-label="Audio player" hidden>
+            <div class="pl-preview" aria-hidden="true">
+              <p id="pl-previous"></p>
+              <p id="pl-current"></p>
+              <p id="pl-next"></p>
+            </div>
+            <div class="pl-track">
+              <canvas id="pl-marks" aria-hidden="true"></canvas>
+              <input type="range" id="pl-slider" min="0" max="1" step="0.1" value="0" aria-label="Position in the recording">
+            </div>
+            <div class="pl-controls">
+              <span class="pl-clock"><span id="pl-time">0:00</span> / <span id="pl-length">0:00</span></span>
+              <button type="button" class="btn small" id="pl-back" aria-label="Back 10 seconds">&minus;10</button>
+              <button type="button" class="btn primary" id="pl-play">Play</button>
+              <button type="button" class="btn small" id="pl-forward" aria-label="Forward 10 seconds">+10</button>
+              <select id="pl-rate" aria-label="Playback speed">
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="1.75">1.75x</option>
+                <option value="2">2x</option>
+              </select>
+              <button type="button" class="btn small" id="pl-follow" hidden>Follow</button>
+            </div>
+            <p class="hint" id="pl-note" role="status"></p>
+          </section>
         </article>
       </div>
     </section>

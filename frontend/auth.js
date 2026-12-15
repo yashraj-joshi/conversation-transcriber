@@ -4,7 +4,16 @@ const REFRESH_KEY = 'ct.refreshToken';
 const EMAIL_KEY = 'ct.email';
 const ID_KEY = 'ct.idToken';
 
-export class AuthError extends Error {}
+export class AuthError extends Error {
+  constructor(message, { rejected = true } = {}) {
+    super(message);
+    this.name = 'AuthError';
+    this.rejected = rejected; // false: Cognito was busy or down, so the saved sign-in is still good
+  }
+}
+
+/** 'signedout' fires on every way out: the button, an expired session, or signing out in another tab. */
+export const events = new EventTarget();
 
 async function cognito(target, body) {
   const resp = await fetch(`https://cognito-idp.${cfg().region}.amazonaws.com/`, {
@@ -14,6 +23,7 @@ async function cognito(target, body) {
       'X-Amz-Target': `AWSCognitoIdentityProviderService.${target}`,
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -25,7 +35,9 @@ async function cognito(target, body) {
       UserNotConfirmedException: 'This account is not confirmed yet.',
       TooManyRequestsException: 'Too many attempts. Wait a minute and try again.',
     };
-    throw new AuthError(messages[type] || data.message || `Sign-in failed (${resp.status}).`);
+    throw new AuthError(messages[type] || data.message || `Sign-in failed (${resp.status}).`, {
+      rejected: resp.status < 500 && type !== 'TooManyRequestsException',
+    });
   }
   return data;
 }
@@ -86,7 +98,12 @@ export function signOut() {
   idToken = null;
   safeSet(sessionStorage, ID_KEY, null);
   safeSet(localStorage, REFRESH_KEY, null);
+  events.dispatchEvent(new Event('signedout'));
 }
+
+window.addEventListener('storage', (e) => {
+  if (e.key === REFRESH_KEY && !e.newValue) signOut();
+});
 
 /** A valid ID token, refreshing it if it expires within a minute. Throws AuthError when signed out. */
 export async function getIdToken({ force = false } = {}) {
@@ -103,6 +120,7 @@ export async function getIdToken({ force = false } = {}) {
     safeSet(sessionStorage, ID_KEY, idToken);
     return idToken;
   } catch (err) {
+    if (err instanceof AuthError && !err.rejected) throw new Error(err.message); // try again later
     if (err instanceof AuthError) {
       signOut();
       throw new AuthError('Your session expired. Please sign in again.');
