@@ -23,7 +23,7 @@ or IndexedDB records on the device.
   16 kHz mono `wav`; amended by 002).
 - Size is 1 B – 18 MB (enforced by the presigned POST policy; 18 MB raw stays under OpenRouter's 25 MB
   base64 limit).
-- Expires after `audio_retention_days` (default 30).
+- Expires after `audio_retention_days` (default 365).
 
 ## Status — `status/<recordingId>.json`
 

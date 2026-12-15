@@ -85,7 +85,9 @@ data "aws_iam_policy_document" "api" {
     resources = [
       "${aws_s3_bucket.data.arn}/status/*",
       "${aws_s3_bucket.data.arn}/transcripts/*",
+      "${aws_s3_bucket.data.arn}/timings/*",
       "${aws_s3_bucket.data.arn}/trash/*",
+      "${aws_s3_bucket.data.arn}/audio/*/recording.wav", # spec 005: signs playback links
     ]
   }
   statement {
@@ -93,6 +95,7 @@ data "aws_iam_policy_document" "api" {
     actions = ["s3:PutObject", "s3:DeleteObject"]
     resources = [
       "${aws_s3_bucket.data.arn}/transcripts/*",
+      "${aws_s3_bucket.data.arn}/timings/*",
       "${aws_s3_bucket.data.arn}/trash/*",
     ]
   }
@@ -111,7 +114,7 @@ data "aws_iam_policy_document" "api" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["audio/*", "status/*", "work/*", "transcripts/", "transcripts/*", "trash/*"]
+      values   = ["audio/*", "status/*", "work/*", "transcripts/", "transcripts/*", "timings/*", "trash/*"]
     }
   }
 }
@@ -130,6 +133,7 @@ data "aws_iam_policy_document" "transcriber" {
       "${aws_s3_bucket.data.arn}/status/*",
       "${aws_s3_bucket.data.arn}/work/*",
       "${aws_s3_bucket.data.arn}/transcripts/*",
+      "${aws_s3_bucket.data.arn}/timings/*",
       "${aws_s3_bucket.data.arn}/${local.vocabulary_key}",
     ]
   }
@@ -140,7 +144,14 @@ data "aws_iam_policy_document" "transcriber" {
       "${aws_s3_bucket.data.arn}/status/*",
       "${aws_s3_bucket.data.arn}/work/*",
       "${aws_s3_bucket.data.arn}/transcripts/*",
+      "${aws_s3_bucket.data.arn}/timings/*",
+      "${aws_s3_bucket.data.arn}/audio/*/recording.wav",
     ]
+  }
+  statement {
+    sid       = "AbortJoin" # clean up a failed recording.wav upload (spec 005)
+    actions   = ["s3:AbortMultipartUpload"]
+    resources = ["${aws_s3_bucket.data.arn}/audio/*/recording.wav"]
   }
   statement {
     sid       = "List" # so a missing status/work/vocabulary object reads as NoSuchKey, not AccessDenied
@@ -149,7 +160,7 @@ data "aws_iam_policy_document" "transcriber" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["status/*", "work/*", "transcripts/*", local.vocabulary_key]
+      values   = ["audio/*", "status/*", "work/*", "transcripts/*", "timings/*", local.vocabulary_key]
     }
   }
   statement {
@@ -193,12 +204,13 @@ resource "aws_lambda_function" "api" {
   handler          = "api.handler"
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
-  memory_size      = 256
+  memory_size      = 1024 # CPU grows with memory; at 256 MB the first request took about 3 s (005 R8)
   timeout          = 10
 
   environment {
     variables = {
-      DATA_BUCKET = aws_s3_bucket.data.id
+      DATA_BUCKET          = aws_s3_bucket.data.id
+      AUDIO_RETENTION_DAYS = tostring(var.audio_retention_days)
     }
   }
 

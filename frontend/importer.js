@@ -71,6 +71,7 @@ export async function prepare(buffer, { title, startedAt, sourceName }, onProgre
 
   await store.putRecording({
     id,
+    layout: 2,
     startedAt: startedAt.toISOString(),
     tzOffsetMinutes: -startedAt.getTimezoneOffset(),
     title: title || null,

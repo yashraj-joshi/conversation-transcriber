@@ -10,6 +10,18 @@ export const WARN_BEFORE_SECONDS = 5 * 60;
 export const MIN_SECONDS = 1;
 const FLUSH_SECONDS = 10;
 const GAP_LIMIT_MS = 8000;
+const SAVE_RETRY_MS = [250, 1000, 3000]; // then every 3 s
+
+const lockName = (id) => `recording-${id}`;
+
+/** Hold a lock for as long as this page records, so that another tab doesn't take the recording for a crashed one.
+ *  The browser frees it if the page dies. Returns the function that releases it. */
+function holdLock(id) {
+  if (!navigator.locks) return Promise.resolve(() => {});
+  return new Promise((resolve) => {
+    navigator.locks.request(lockName(id), () => new Promise((release) => resolve(release))).catch(() => resolve(() => {}));
+  });
+}
 
 export function isSupported() {
   return !!(navigator.mediaDevices?.getUserMedia && window.AudioContext && window.AudioWorkletNode && window.indexedDB);
@@ -27,25 +39,37 @@ export class Recorder extends EventTarget {
   }
 
   async start({ title } = {}) {
-    if (this.state !== 'idle') throw new Error('already recording');
+    if (this.state !== 'idle' || this.starting) throw new Error('already recording');
+    this.starting = true;
+    try {
+      return await this._start(title);
+    } catch (err) {
+      this.state = 'idle';
+      if (this.recording) this._unlisten();
+      this._release();
+      this.unlock?.();
+      throw err;
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  async _start(title) {
+    this.recording = null;
+    navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear recordings when space is short
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
-    try {
-      this.ctx = new AudioContext();
-      await this.ctx.audioWorklet.addModule('pcm-worklet.js');
-      this.source = this.ctx.createMediaStreamSource(this.stream);
-      this.node = new AudioWorkletNode(this.ctx, 'pcm-capture', {
-        numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit',
-      });
-      this.mute = this.ctx.createGain();
-      this.mute.gain.value = 0;
-      this.source.connect(this.node).connect(this.mute).connect(this.ctx.destination);
-      this.resampler = createResampler(this.ctx.sampleRate);
-    } catch (err) {
-      this._release();
-      throw err;
-    }
+    this.ctx = new AudioContext();
+    await this.ctx.audioWorklet.addModule('pcm-worklet.js');
+    this.source = this.ctx.createMediaStreamSource(this.stream);
+    this.node = new AudioWorkletNode(this.ctx, 'pcm-capture', {
+      numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit',
+    });
+    this.mute = this.ctx.createGain();
+    this.mute.gain.value = 0;
+    this.source.connect(this.node).connect(this.mute).connect(this.ctx.destination);
+    this.resampler = createResampler(this.ctx.sampleRate);
 
     const startedAt = new Date();
     this.id = crypto.randomUUID();
@@ -59,6 +83,7 @@ export class Recorder extends EventTarget {
     this.lastDataAt = Date.now();
     this.recording = {
       id: this.id,
+      layout: 2, // stored in a folder named after the start time (spec 005)
       startedAt: startedAt.toISOString(),
       tzOffsetMinutes: -startedAt.getTimezoneOffset(),
       title: title || null,
@@ -68,6 +93,7 @@ export class Recorder extends EventTarget {
       closedParts: [],
       closedSamples: 0,
     };
+    this.unlock = await holdLock(this.id);
     await store.putRecording(this.recording);
 
     this.node.port.onmessage = (e) => this._onFrames(e.data);
@@ -107,12 +133,13 @@ export class Recorder extends EventTarget {
     const durationSeconds = Math.round((this.totalSamples / TARGET_RATE) * 10) / 10;
     let result;
     if (durationSeconds < MIN_SECONDS) {
-      await store.deleteRecording(id);
+      await this._untilSaved(() => store.deleteRecording(id));
       result = { id, discarded: true, reason };
     } else {
-      await store.updateRecording(id, { state: 'uploading', partCount: this.partIndex, durationSeconds });
+      await this._untilSaved(() => store.updateRecording(id, { state: 'uploading', partCount: this.partIndex, durationSeconds }));
       result = { id, discarded: false, reason, durationSeconds, partCount: this.partIndex };
     }
+    this.unlock?.();
     this.state = 'idle';
     this.totalSamples = 0;
     this.dispatchEvent(new CustomEvent('stopped', { detail: result }));
@@ -141,11 +168,24 @@ export class Recorder extends EventTarget {
   }
 
   _enqueue(fn) {
-    this.queue = this.queue.then(fn).catch((err) => {
-      console.error('[recorder]', err);
-      this.dispatchEvent(new CustomEvent('error', { detail: err }));
-    });
+    this.queue = this.queue.then(fn);
     return this.queue;
+  }
+
+  /** Repeat until it works. The audio stays in memory meanwhile, so nothing is dropped: space comes back as parts
+   *  upload, and a lost connection to the browser's database is reopened. */
+  async _untilSaved(fn) {
+    for (let tries = 0; ; tries++) {
+      try {
+        const result = await fn();
+        if (tries > 1) this.dispatchEvent(new CustomEvent('saved'));
+        return result;
+      } catch (err) {
+        console.error('[recorder]', err);
+        if (tries === 1) this.dispatchEvent(new CustomEvent('error', { detail: err }));
+        await new Promise((r) => setTimeout(r, SAVE_RETRY_MS[Math.min(tries, SAVE_RETRY_MS.length - 1)]));
+      }
+    }
   }
 
   _flush() {
@@ -162,7 +202,7 @@ export class Recorder extends EventTarget {
     const id = this.id;
     const part = this.partIndex;
     const seq = this.seq++;
-    this._enqueue(() => store.addChunk(id, part, seq, data.buffer));
+    this._enqueue(() => this._untilSaved(() => store.addChunk(id, part, seq, data.buffer)));
   }
 
   _closePart() {
@@ -173,14 +213,22 @@ export class Recorder extends EventTarget {
     this.partSamples = 0;
     this.seq = 0;
     this._enqueue(async () => {
-      const samples = await store.assemblePart(id, index);
-      if (samples > 0) this.dispatchEvent(new CustomEvent('part', { detail: { recordingId: id, index } }));
+      try {
+        await store.assemblePart(id, index);
+      } catch (err) { // its audio is safe in chunks; the upload queue puts it together later
+        console.error('[recorder]', err);
+      }
+      this.dispatchEvent(new CustomEvent('part', { detail: { recordingId: id, index } }));
     });
   }
 
   _listen() {
     this.onTrackEnded = () => this.stop('interrupted');
-    this.stream.getAudioTracks().forEach((t) => t.addEventListener('ended', this.onTrackEnded));
+    this.onTrackMute = () => this.dispatchEvent(new CustomEvent('muted'));
+    this.stream.getAudioTracks().forEach((t) => {
+      t.addEventListener('ended', this.onTrackEnded);
+      t.addEventListener('mute', this.onTrackMute);
+    });
     this.onVisibility = async () => {
       if (document.visibilityState === 'hidden') {
         this._flush();
@@ -202,7 +250,10 @@ export class Recorder extends EventTarget {
     clearInterval(this.gapTimer);
     document.removeEventListener('visibilitychange', this.onVisibility);
     window.removeEventListener('pagehide', this.onPageHide);
-    this.stream?.getAudioTracks().forEach((t) => t.removeEventListener('ended', this.onTrackEnded));
+    this.stream?.getAudioTracks().forEach((t) => {
+      t.removeEventListener('ended', this.onTrackEnded);
+      t.removeEventListener('mute', this.onTrackMute);
+    });
   }
 
   _release() {
@@ -223,22 +274,34 @@ export class Recorder extends EventTarget {
   }
 }
 
-/** Finalise recordings left in state 'recording' by a crash or closed tab (except the active one). */
+/** Finalise recordings left in state 'recording' by a crash or closed tab. Skips any that another tab is recording. */
 export async function recoverInterrupted(activeId) {
   const recovered = [];
-  for (const rec of await store.listRecordings()) {
-    if (rec.state !== 'recording' || rec.id === activeId) continue;
-    for (const idx of await store.chunkPartIndexes(rec.id)) await store.assemblePart(rec.id, idx);
-    const fresh = await store.getRecording(rec.id);
-    const closed = fresh.closedParts || [];
-    const durationSeconds = Math.round(((fresh.closedSamples || 0) / TARGET_RATE) * 10) / 10;
-    if (closed.length === 0 || durationSeconds < MIN_SECONDS) {
-      await store.deleteRecording(rec.id);
-      continue;
+  for (const { id, state } of await store.listRecordings()) {
+    if (state !== 'recording' || id === activeId) continue;
+    try {
+      const recover = async (lock) => {
+        if (lock && await recoverOne(id)) recovered.push(id);
+      };
+      if (navigator.locks) await navigator.locks.request(lockName(id), { ifAvailable: true }, recover);
+      else await recover(true);
+    } catch (err) {
+      console.warn('[recover]', err); // it stays on the device and is tried again at the next start
     }
-    const partCount = Math.max(...closed) + 1;
-    await store.updateRecording(rec.id, { state: 'uploading', partCount, durationSeconds, recovered: true });
-    recovered.push(rec.id);
   }
   return recovered;
+}
+
+async function recoverOne(id) {
+  await store.assembleLeftovers(id);
+  const rec = await store.getRecording(id);
+  if (rec?.state !== 'recording') return false; // another tab has just finished it
+  const closed = rec.closedParts || [];
+  const durationSeconds = Math.round(((rec.closedSamples || 0) / TARGET_RATE) * 10) / 10;
+  if (closed.length === 0 || durationSeconds < MIN_SECONDS) {
+    await store.deleteRecording(id);
+    return false;
+  }
+  await store.updateRecording(id, { state: 'uploading', partCount: Math.max(...closed) + 1, durationSeconds, recovered: true });
+  return true;
 }

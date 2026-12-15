@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Browser test for library.js (spec 005 FR-019, FR-021, SC-009). Run by run-browser-test.mjs. -->
+<html lang="en">
+<head><meta charset="utf-8"><title>library test</title></head>
+<body>
+<pre id="result">running</pre>
+<script type="module">
+import * as library from '../library.js';
+import * as store from '../store.js';
+
+const out = {};
+try {
+  const A = 'transcripts/2026-11/a.txt';
+  const B = 'transcripts/2026-12/b.txt';
+  await store.putRecording({ id: 'r1', startedAt: '2026-12-01T00:00:00Z', state: 'uploading' });
+  await store.putPart('r1', 0, new ArrayBuffer(10), 5);
+
+  let s = library.session();
+  await library.putTranscript(A, { text: 'one', version: 'v1' }, s);
+  await library.putTranscript(B, { text: 'two', version: 'v2' }, s);
+  await library.putList('months', ['2026-12', '2026-11'], s);
+  await library.putPosition(A, { seconds: 12 });
+  out.saved = [(await library.getTranscript(A)).text, await library.getList('months'), (await library.getPosition(A)).seconds];
+  out.missing = await library.getTranscript('nope');
+
+  await library.prune((key) => key.startsWith('transcripts/2026-11/'));
+  out.pruned = [await library.getTranscript(A), await library.getPosition(A), (await library.getTranscript(B)).text];
+
+  // A request that was under way at sign-out must not bring content back.
+  s = library.session();
+  const late = new Promise((r) => setTimeout(r, 50)).then(() => library.putTranscript(A, { text: 'late' }, s));
+  library.putTranscript(B, { text: 'same moment' }, s);
+  await library.clear();
+  await late;
+  out.afterClear = [await library.getTranscript(A), await library.getTranscript(B), await library.getList('months')];
+  out.queueKept = [(await store.listRecordings()).length, (await store.listParts('r1')).length];
+
+  await library.putTranscript(A, { text: 'next sign-in' }, library.session());
+  out.usableAgain = (await library.getTranscript(A)).text;
+  out.ok = true;
+} catch (err) {
+  out.ok = false;
+  out.error = `${err.name}: ${err.message}\n${err.stack}`;
+}
+document.getElementById('result').textContent = JSON.stringify(out);
+</script>
+</body>
+</html>

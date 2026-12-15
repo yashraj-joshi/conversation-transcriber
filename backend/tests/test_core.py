@@ -7,6 +7,8 @@ import core
 RID = "3f2c9a1b-1234-4abc-8def-0123456789ab"
 NOW = datetime(2026, 11, 11, 23, 0, 0, tzinfo=timezone.utc)
 
+FOLDER = f"2026-11-11_14-30-05_{RID}"
+
 
 class KeyTests(unittest.TestCase):
     def test_transcript_key_uses_local_time_and_month(self):
@@ -39,7 +41,32 @@ class KeyTests(unittest.TestCase):
                 core.validate_recording_id(bad)
 
     def test_manifest_key_roundtrip(self):
-        self.assertEqual(core.recording_id_from_manifest_key(core.manifest_key(RID)), RID)
+        self.assertEqual(core.folder_from_manifest_key(core.manifest_key(RID)), RID)
+        self.assertEqual(core.folder_from_manifest_key(core.manifest_key(FOLDER)), FOLDER)
+        for bad in [f"audio/{FOLDER}/part-000.wav", f"audio/x{RID}/manifest.json", f"audio/2026_{RID}/manifest.json"]:
+            with self.assertRaises(core.ValidationError):
+                core.folder_from_manifest_key(bad)
+
+    def test_dated_folder_matches_transcript_name(self):
+        started = core.parse_started_at("2026-11-11T22:30:05.999Z")
+        folder = core.recording_folder(RID, started, -480)
+        self.assertEqual(folder, FOLDER)
+        transcript = core.transcript_key(RID, started, -480)
+        self.assertEqual(core.transcript_folders(transcript, RID), [FOLDER, RID])
+        self.assertIn(folder[:19], transcript)
+        self.assertEqual(core.folder_recording_id(folder), RID)
+        self.assertEqual(core.parse_part_key(core.part_key(folder, 3, "wav")), (3, "wav"))
+
+    def test_timing_keys(self):
+        key = "transcripts/2026-11/2026-11-11_14-30-05_3f2c9a1b.txt"
+        self.assertEqual(core.timing_key(key), "timings/2026-11/2026-11-11_14-30-05_3f2c9a1b.json")
+        self.assertEqual(core.timing_key("trash/" + key), "trash/timings/2026-11/2026-11-11_14-30-05_3f2c9a1b.json")
+        with self.assertRaises(core.ValidationError):
+            core.timing_key("audio/x")
+
+    def test_audio_removal_is_next_midnight_utc(self):
+        stored = datetime(2026, 11, 14, 20, 23, 31, tzinfo=timezone.utc)  # S3 reported 15 Nov 2027 for this one
+        self.assertEqual(core.audio_removal_date(stored, 365).isoformat(), "2027-11-15T00:00:00+00:00")
 
 
 class ValidationTests(unittest.TestCase):
@@ -47,6 +74,13 @@ class ValidationTests(unittest.TestCase):
         req = core.validate_upload_request({"recordingId": RID, "index": 0, "contentType": "audio/wav"})
         self.assertEqual(req["key"], f"audio/{RID}/part-000.wav")
         self.assertEqual(req["contentType"], "audio/wav")
+        base = {"recordingId": RID, "index": 0, "contentType": "audio/wav"}
+        dated = core.validate_upload_request({**base, "startedAt": "2026-11-11T22:30:05Z", "tzOffsetMinutes": -480})
+        self.assertEqual(dated["key"], f"audio/{FOLDER}/part-000.wav")
+        for extra in [{"startedAt": "2026-11-11T22:30:05Z"}, {"tzOffsetMinutes": 0},
+                      {"startedAt": "../x", "tzOffsetMinutes": 0}, {"startedAt": "2026-11-11T22:30:05Z", "tzOffsetMinutes": 9999}]:
+            with self.assertRaises(core.ValidationError):
+                core.validate_upload_request({**base, **extra})
         for ct in ["audio/mp4", "audio/webm;codecs=opus", "video/mp4", None]:
             with self.assertRaises(core.ValidationError):
                 core.validate_upload_request({"recordingId": RID, "index": 0, "contentType": ct})
@@ -216,7 +250,7 @@ class SpeakerTests(unittest.TestCase):
             {"start": 6.0, "text": "   ", "speaker": 2},
             {"start": 7.0, "text": "And you?", "speaker": 2},
         ])
-        body = core.part_body({"text": "ignored", "segments": segs}, 2)
+        body = core.part_body({"text": "ignored", "segments": segs}, 600.064)
         self.assertEqual(body, "[00:10:00] Speaker 1: Hi. How are you?\n\n[00:10:05] Speaker 2: Good. And you?")
 
     def test_part_body_falls_back_to_text(self):

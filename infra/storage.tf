@@ -107,6 +107,17 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
   }
 
   rule {
+    id     = "timing-old-versions" # spec 005: sentence times are kept as long as their transcript
+    status = "Enabled"
+    filter {
+      prefix = "timings/"
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 90
+    }
+  }
+
+  rule {
     id     = "abort-incomplete-multipart"
     status = "Enabled"
     filter {}

@@ -13,7 +13,7 @@ openrouter_data_collection = "deny"
 
 speaker_labels         = false # true = "Speaker 1: …" turns, numbered per 5-minute part
 transcribe_parallelism = 4
-audio_retention_days   = 30
+audio_retention_days   = 365
 log_retention_days     = 30
 
 # For local frontend development (python3 -m http.server -d frontend 8000):

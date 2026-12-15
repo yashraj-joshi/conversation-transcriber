@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Conversation Transcriber API
-  version: 1.2.0
+  version: 1.3.0
   description: >
     HTTP API (API Gateway v2). Every route requires `Authorization: Bearer <Cognito ID token>`.
     Errors use `{ "error": "<message>" }` with 400/401/404/409/500.
@@ -47,10 +47,32 @@ components:
             originalKey: { type: string }
             deletedAt: { type: string, format: date-time }
             purgeAt: { type: string, format: date-time }
+    Audio:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [available, expired, none] }
+        removesAt: { type: string, format: date-time, nullable: true, description: "Removal date, past or future; null when unknown" }
+    Timing:
+      type: object
+      description: When each sentence is spoken. See specs/005-audio-playback-sync/data-model.md
+      required: [v, durationSeconds, bodyLength, sentences]
+      properties:
+        v: { type: integer, enum: [1] }
+        durationSeconds: { type: number }
+        bodyLength: { type: integer }
+        gaps: { type: array, items: { type: array, items: { type: number } } }
+        sentences:
+          type: array
+          items: { type: array, minItems: 5, maxItems: 5, items: { type: number } }
+          example: [[0, 23, 0.16, 1.1, 0]]
 paths:
   /uploads:
     post:
       summary: Get a presigned POST for one audio part
+      description: >
+        With both `startedAt` and `tzOffsetMinutes` the part goes to the dated folder (spec 005). With neither it goes
+        to the folder named after the recording id. With only one, 400. They must not change during a recording.
       requestBody:
         required: true
         content:
@@ -62,6 +84,8 @@ paths:
                 recordingId: { type: string, format: uuid }
                 index: { type: integer, minimum: 0, maximum: 35 }
                 contentType: { type: string, enum: [audio/wav, audio/mpeg, audio/flac], example: audio/wav }
+                startedAt: { type: string, format: date-time }
+                tzOffsetMinutes: { type: integer, minimum: -840, maximum: 840 }
       responses:
         "200":
           description: Presigned POST (send as multipart/form-data with `fields` then `file`)
@@ -72,7 +96,7 @@ paths:
                 properties:
                   url: { type: string }
                   fields: { type: object, additionalProperties: { type: string } }
-                  key: { type: string, example: audio/3f2c.../part-000.wav }
+                  key: { type: string, example: audio/2026-11-11_14-30-05_3f2c.../part-000.wav }
                   maxBytes: { type: integer, example: 18874368 }
         "400": { description: Invalid input }
   /recordings/{id}/complete:
@@ -153,9 +177,31 @@ paths:
         "409": { description: A transcript with the same name already exists }
   /transcript:
     get:
-      summary: Full transcript text (also accepts trash/… keys)
+      summary: Transcript text, timings and audio state (also accepts trash/… keys)
       parameters:
         - { name: key, in: query, required: true, schema: { type: string } }
+        - { name: version, in: query, required: false, schema: { type: string }, description: "The version already saved on the device (spec 005)" }
+      responses:
+        "200":
+          description: If `version` still matches, only `key`, `version` and `notModified` are returned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, version]
+                properties:
+                  key: { type: string }
+                  version: { type: string, description: "Opaque; changes when the text, timings or audio state change" }
+                  notModified: { type: boolean }
+                  text: { type: string }
+                  timing: { nullable: true, allOf: [{ $ref: "#/components/schemas/Timing" }] }
+                  audio: { $ref: "#/components/schemas/Audio" }
+        "404": { description: Not found }
+  /transcript/audio:
+    get:
+      summary: Temporary link to play one recording (spec 005)
+      parameters:
+        - { name: key, in: query, required: true, schema: { type: string }, description: "transcripts/… only; trash/… gives 400" }
       responses:
         "200":
           description: OK
@@ -163,7 +209,8 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [url, expiresAt]
                 properties:
-                  key: { type: string }
-                  text: { type: string }
-        "404": { description: Not found }
+                  url: { type: string, description: "Presigned GET for one file. Supports byte ranges" }
+                  expiresAt: { type: string, format: date-time, description: "At most 1 hour ahead" }
+        "404": { description: No audio for this transcript }

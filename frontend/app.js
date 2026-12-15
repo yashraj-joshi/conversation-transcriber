@@ -4,8 +4,10 @@ import * as api from './api.js';
 import * as store from './store.js';
 import { Recorder, recoverInterrupted, isSupported } from './recorder.js';
 import * as importer from './importer.js';
+import * as library from './library.js';
+import * as viewer from './viewer.js';
+import { $, el, notify } from './ui.js';
 
-const $ = (id) => document.getElementById(id);
 const recorder = new Recorder();
 const POLL_MS = 4000;
 const KEEP_DONE = 20;
@@ -21,25 +23,6 @@ function fmtClock(seconds) {
 function fmtWhen(iso) {
   const d = new Date(iso);
   return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
-
-function el(tag, attrs = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === 'class') node.className = v;
-    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
-    else if (v !== false && v != null) node.setAttribute(k, v === true ? '' : v);
-  }
-  for (const c of children.flat()) if (c != null) node.append(c);
-  return node;
-}
-
-let noticeTimer = null;
-function notify(text, { sticky = false } = {}) {
-  $('notice-text').textContent = text;
-  $('notice').hidden = false;
-  clearTimeout(noticeTimer);
-  if (!sticky) noticeTimer = setTimeout(() => ($('notice').hidden = true), 8000);
 }
 
 const isTouchApple = () => 'standalone' in navigator && navigator.maxTouchPoints > 1;
@@ -65,7 +48,8 @@ function show(view) {
     if (t.dataset.view === view) t.setAttribute('aria-current', 'page');
     else t.removeAttribute('aria-current');
   });
-  if (view === 'transcripts') loadMonths();
+  if (view === 'transcripts') viewer.loadMonths();
+  else viewer.pausePlayback();
   if (view === 'record') renderDeviceList();
 }
 
@@ -83,6 +67,7 @@ function showSignInError(message) {
 // --- recording UI --------------------------------------------------------------------------------
 
 let tick = null;
+let lastRecorderState = 'idle';
 
 function renderRecorder() {
   const s = recorder.state;
@@ -97,14 +82,18 @@ function renderRecorder() {
   $('rec-state').textContent = { idle: 'Ready', recording: 'Recording', paused: 'Paused', stopping: 'Saving…' }[s];
   $('rec-state').dataset.state = s;
   $('timer').textContent = fmtClock(recorder.elapsedSeconds);
+  if (s !== lastRecorderState) viewer.recordingChanged();
+  lastRecorderState = s;
 }
 
 async function startRecording() {
+  if (recorder.starting) return; // tapped twice
   if (importing || !$('import-panel').hidden) return notify('Finish or cancel the file upload first.');
   if (!isSupported()) {
     notify('This browser cannot record audio. Use Safari on iPhone, or Chrome, Edge, or Safari on a computer.', { sticky: true });
     return;
   }
+  viewer.pausePlayback(); // so that it isn't recorded (spec 005)
   try {
     await recorder.start({ title: $('title').value.trim() || null });
   } catch (err) {
@@ -127,7 +116,11 @@ async function stopRecording(reason = 'user') {
 recorder.addEventListener('part', () => pump());
 recorder.addEventListener('warning', () =>
   notify('Recording will stop automatically in 5 minutes (3-hour limit).', { sticky: true }));
-recorder.addEventListener('error', (e) => notify(`Saving audio on this device failed: ${e.detail?.message || e.detail}`, { sticky: true }));
+recorder.addEventListener('error', (e) =>
+  notify(`Your device could not save the latest audio (${e.detail?.name || e.detail}). Keep this app open: it keeps trying, and nothing is lost meanwhile. Free up storage if the device is full.`, { sticky: true }));
+recorder.addEventListener('saved', () => notify('The audio is saved on this device again.'));
+recorder.addEventListener('muted', () =>
+  notify('The microphone was muted or taken by another app, so this recording may be silent. Check it before you go on.', { sticky: true }));
 recorder.addEventListener('stopped', (e) => {
   clearInterval(tick);
   const r = e.detail;
@@ -137,6 +130,7 @@ recorder.addEventListener('stopped', (e) => {
   $('title').value = '';
   renderRecorder();
   renderDeviceList();
+  if (!auth.isSignedIn()) requireSignIn('Your session expired. The recording is saved on this device and uploads after you sign in.');
   pump();
 });
 
@@ -169,7 +163,7 @@ async function renderDeviceList() {
     }
     const actions = [];
     if (rec.state === 'done' && rec.transcriptKey) {
-      actions.push(el('button', { type: 'button', class: 'btn small', onclick: () => openTranscript(rec.transcriptKey) }, 'Open'));
+      actions.push(el('button', { type: 'button', class: 'btn small', onclick: () => viewer.openTranscript(rec.transcriptKey) }, 'Open'));
     }
     if (rec.state === 'failed') {
       actions.push(el('button', { type: 'button', class: 'btn small primary', onclick: () => retry(rec.id) }, 'Retry'));
@@ -191,6 +185,8 @@ async function renderDeviceList() {
 }
 
 async function forget(id) {
+  const rec = await store.getRecording(id);
+  if (rec?.state === 'failed' && !window.confirm('This recording has no transcript yet. If you hide it, you can no longer retry it here. Hide it anyway?')) return;
   await store.deleteRecording(id);
   renderDeviceList();
 }
@@ -219,6 +215,8 @@ async function pump() {
       pumpAgain = false;
       await pumpOnce();
     } while (pumpAgain);
+  } catch (err) {
+    handleTransient(err, 'Queue'); // e.g. the browser's database was unavailable
   } finally {
     pumping = false;
   }
@@ -228,15 +226,18 @@ async function pumpOnce() {
   const recs = await store.listRecordings();
   for (const rec of recs) {
     if (rec.state !== 'recording' && rec.state !== 'uploading') continue;
-    const parts = (await store.listParts(rec.id)).sort((a, b) => a.index - b.index);
-    for (const part of parts) {
-      try {
-        await api.uploadPart(rec.id, part);
-        await store.deletePart(rec.id, part.index);
+    try {
+      if (rec.state === 'uploading') await store.assembleLeftovers(rec.id);
+      const parts = (await store.listParts(rec.id)).sort((a, b) => a.index - b.index);
+      for (const part of parts) {
+        await api.uploadPart(rec, part);
+        await store.deletePart(rec.id, part.index); // only now that the server has it
         renderDeviceList();
-      } catch (err) {
-        return handleTransient(err, 'Upload');
       }
+    } catch (err) {
+      handleTransient(err, 'Upload');
+      if (err instanceof api.ApiError) continue; // refused or busy: don't hold up the other recordings
+      return;
     }
     if (rec.state === 'uploading') await submit(rec);
   }
@@ -298,7 +299,7 @@ async function poll() {
       if (status.state === 'done') {
         await store.updateRecording(rec.id, { state: 'done', transcriptKey: status.transcriptKey, error: null });
         notify(`Transcript ready: ${rec.title || fmtWhen(rec.startedAt)}`);
-        if (currentView === 'transcripts') loadMonths();
+        if (currentView === 'transcripts') viewer.loadMonths();
       } else if (status.state === 'failed' && (status.updatedAt || '') >= (rec.submittedServerAt || '')) {
         await store.updateRecording(rec.id, { state: 'failed', error: status.error || 'Transcription failed.' });
       } else if (Date.now() - (rec.submittedLocalAt || Date.now()) > STALE_MS) {
@@ -312,206 +313,6 @@ async function poll() {
   }
   renderDeviceList();
   if (active) ensurePolling();
-}
-
-// --- transcripts (list, viewer, delete/restore: spec 004) -----------------------------------------
-
-const DELETED = '__deleted__';
-let selectedMonth = null;
-let openKey = null;
-let openText = '';
-let monthsCache = [];
-
-function fmtDay(iso) {
-  return new Date(iso).toLocaleDateString(undefined, { dateStyle: 'medium' });
-}
-
-function headerFields(text) {
-  const fields = {};
-  for (const line of text.split('\n\n')[0].split('\n')) {
-    const i = line.indexOf(': ');
-    if (i > 0 && !(line.slice(0, i) in fields)) fields[line.slice(0, i)] = line.slice(i + 2);
-  }
-  return fields;
-}
-
-async function loadMonths() {
-  let months;
-  try {
-    months = await api.listMonths();
-  } catch (err) {
-    if (err instanceof auth.AuthError) return requireSignIn(err.message);
-    notify(`Could not load transcripts: ${err.message}`);
-    return;
-  }
-  monthsCache = months;
-  if (selectedMonth !== DELETED && !months.includes(selectedMonth)) selectedMonth = months[0] || DELETED;
-  const box = $('months');
-  box.replaceChildren();
-  const chip = (value, label) => el('button', {
-    type: 'button', class: `month${value === DELETED ? ' deleted' : ''}`, role: 'tab',
-    'aria-selected': value === selectedMonth ? 'true' : 'false',
-    onclick: () => { selectedMonth = value; loadMonths(); },
-  }, label);
-  for (const m of months) {
-    box.append(chip(m, new Date(`${m}-01T12:00:00`).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })));
-  }
-  box.append(chip(DELETED, 'Deleted'));
-  loadItems(selectedMonth);
-}
-
-function itemButton(item, { deleted = false } = {}) {
-  const [date, time] = item.recordedAt.split(' ');
-  const when = new Date(`${date}T${time}`);
-  const whenText = `${when.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })} · ${when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
-  return el('button', {
-    type: 'button', class: `tx-item${item.key === openKey ? ' active' : ''}`,
-    onclick: () => openTranscript(item.key),
-  },
-  el('span', { class: 'tx-item-title' }, item.title || whenText),
-  el('span', { class: 'tx-item-date' }, item.title ? whenText : (deleted ? '' : 'No title yet')),
-  item.summary ? el('span', { class: 'tx-item-summary' }, item.summary) : null,
-  deleted ? el('span', { class: 'tx-item-deleted' }, `Deleted ${fmtDay(item.deletedAt)} · removed permanently ${fmtDay(item.purgeAt)}`) : null);
-}
-
-async function loadItems(month) {
-  const list = $('tx-items');
-  let items;
-  try {
-    items = month === DELETED ? await api.listDeleted() : month ? await api.listTranscripts(month) : [];
-  } catch (err) {
-    if (err instanceof auth.AuthError) return requireSignIn(err.message);
-    notify(`Could not load ${month === DELETED ? 'deleted transcripts' : month}: ${err.message}`);
-    return;
-  }
-  if (month !== selectedMonth) return; // user switched meanwhile
-  list.replaceChildren(...items.map((item) => el('li', {}, itemButton(item, { deleted: month === DELETED }))));
-  $('tx-empty').hidden = items.length > 0;
-  $('tx-empty').textContent = month === DELETED
-    ? 'Nothing deleted. Deleted transcripts stay here for 90 days.'
-    : (monthsCache.length ? 'No transcripts in this month.' : 'No transcripts yet.');
-}
-
-function clearViewer() {
-  openKey = null;
-  openText = '';
-  $('tx-title').textContent = 'Select a transcript';
-  $('tx-meta').textContent = '';
-  $('tx-summary').hidden = true;
-  $('tx-deleted-banner').hidden = true;
-  $('tx-text').textContent = '';
-  for (const id of ['tx-copy', 'tx-share', 'tx-download', 'tx-delete', 'tx-restore']) $(id).disabled = true;
-  $('tx-delete').hidden = false;
-  $('tx-restore').hidden = true;
-  $('tx-layout').classList.remove('has-selection');
-}
-
-async function openTranscript(key) {
-  const deleted = key.startsWith('trash/');
-  if (currentView !== 'transcripts') {
-    selectedMonth = deleted ? DELETED : key.split('/')[1];
-    show('transcripts');
-  }
-  openKey = key;
-  $('tx-title').textContent = 'Loading…';
-  $('tx-meta').textContent = '';
-  $('tx-summary').hidden = true;
-  $('tx-text').textContent = '';
-  $('tx-layout').classList.add('has-selection');
-  try {
-    openText = await api.getTranscript(key);
-  } catch (err) {
-    if (err instanceof auth.AuthError) return requireSignIn(err.message);
-    $('tx-title').textContent = err.status === 404 ? 'This transcript was deleted or moved' : 'Could not load transcript';
-    $('tx-text').textContent = err.status === 404 ? 'Check the Deleted section.' : err.message;
-    return;
-  }
-  if (openKey !== key) return;
-  const fields = headerFields(openText);
-  $('tx-title').textContent = fields.Title || fields['AI title'] || key.split('/').pop().replace(/\.txt$/, '');
-  $('tx-meta').textContent = [fields.Recorded, fields.Duration].filter(Boolean).join(' · ');
-  $('tx-summary').textContent = fields.Summary || '';
-  $('tx-summary').hidden = !fields.Summary;
-  $('tx-text').textContent = openText;
-  const canShare = typeof navigator.share === 'function';
-  $('tx-copy').disabled = false;
-  $('tx-share').hidden = !canShare;
-  $('tx-share').disabled = false;
-  $('tx-download').hidden = canShare;
-  $('tx-download').disabled = false;
-  $('tx-delete').hidden = deleted;
-  $('tx-delete').disabled = deleted;
-  $('tx-restore').hidden = !deleted;
-  $('tx-restore').disabled = !deleted;
-  $('tx-deleted-banner').hidden = !deleted;
-  if (deleted) $('tx-deleted-banner').textContent = 'This transcript is in Deleted. It is removed permanently 90 days after it was deleted. Restore it to keep it.';
-  document.querySelectorAll('.tx-item').forEach((b) => b.classList.remove('active'));
-  if (selectedMonth) loadItems(selectedMonth);
-}
-
-async function deleteOpenTranscript() {
-  if (!openKey || openKey.startsWith('trash/')) return;
-  const name = $('tx-title').textContent;
-  if (!window.confirm(`Delete "${name}"?\n\nIt moves to Deleted, where you can restore it for 90 days. Its raw audio is removed now.`)) return;
-  $('tx-delete').disabled = true;
-  try {
-    const result = await api.deleteTranscript(openKey);
-    if (result.recordingId) await store.deleteRecording(result.recordingId).catch(() => {});
-    notify(`Deleted. Restore it from Deleted until ${fmtDay(result.purgeAt)}.`);
-    clearViewer();
-    loadMonths();
-    renderDeviceList();
-  } catch (err) {
-    if (err instanceof auth.AuthError) return requireSignIn(err.message);
-    $('tx-delete').disabled = false;
-    notify(`Delete failed: ${err.message}`);
-  }
-}
-
-async function restoreOpenTranscript() {
-  if (!openKey || !openKey.startsWith('trash/')) return;
-  $('tx-restore').disabled = true;
-  try {
-    const { key } = await api.restoreTranscript(openKey);
-    notify('Transcript restored.');
-    selectedMonth = key.split('/')[1];
-    await loadMonths();
-    openTranscript(key);
-  } catch (err) {
-    if (err instanceof auth.AuthError) return requireSignIn(err.message);
-    $('tx-restore').disabled = false;
-    notify(err.status === 409 ? 'Cannot restore: a transcript with the same name already exists.' : `Restore failed: ${err.message}`);
-  }
-}
-
-async function copyTranscript() {
-  try {
-    await navigator.clipboard.writeText(openText);
-    notify('Transcript copied.');
-  } catch {
-    const range = document.createRange();
-    range.selectNodeContents($('tx-text'));
-    getSelection().removeAllRanges();
-    getSelection().addRange(range);
-    notify('Press Cmd/Ctrl+C to copy the selected text.');
-  }
-}
-
-async function shareTranscript() {
-  try {
-    await navigator.share({ title: $('tx-title').textContent, text: openText });
-  } catch (err) {
-    if (err?.name !== 'AbortError') downloadTranscript();
-  }
-}
-
-function downloadTranscript() {
-  const url = URL.createObjectURL(new Blob([openText], { type: 'text/plain;charset=utf-8' }));
-  const a = el('a', { href: url, download: (openKey || 'transcript.txt').split('/').pop() });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // --- file upload (spec 003) ---------------------------------------------------------------------
@@ -606,6 +407,19 @@ async function startImport() {
   }
 }
 
+// --- saved transcripts (spec 005) -----------------------------------------------------------------
+
+/** Signed out or expired: remove transcripts from the screen and the device. The recording queue stays. */
+async function forgetLibrary() {
+  viewer.reset();
+  try {
+    await library.clear();
+  } catch (err) {
+    console.warn('[library]', err);
+    notify('Saved transcripts could not be removed from this device. Clear this site\'s data in the browser settings.', { sticky: true });
+  }
+}
+
 // --- wiring --------------------------------------------------------------------------------------
 
 function wire() {
@@ -615,6 +429,7 @@ function wire() {
     auth.signOut();
     show('signin');
   });
+  auth.events.addEventListener('signedout', forgetLibrary);
   $('notice-dismiss').addEventListener('click', () => ($('notice').hidden = true));
   $('install-dismiss').addEventListener('click', () => {
     $('install-hint').hidden = true;
@@ -629,6 +444,7 @@ function wire() {
       await auth.signIn($('signin-email').value.trim(), $('signin-password').value);
       $('signin-password').value = '';
       show('record');
+      viewer.warm();
       pump();
     } catch (err) {
       showSignInError(err.message || 'Sign-in failed.');
@@ -657,19 +473,20 @@ function wire() {
     else if (recorder.state === 'recording' || recorder.state === 'paused') stopRecording('user');
   });
 
-  $('tx-back').addEventListener('click', () => $('tx-layout').classList.remove('has-selection'));
-  $('tx-copy').addEventListener('click', copyTranscript);
-  $('tx-share').addEventListener('click', shareTranscript);
-  $('tx-download').addEventListener('click', downloadTranscript);
-  $('tx-delete').addEventListener('click', deleteOpenTranscript);
-  $('tx-restore').addEventListener('click', restoreOpenTranscript);
+  viewer.init({
+    requireSignIn,
+    show: () => show('transcripts'),
+    isVisible: () => currentView === 'transcripts',
+    isRecording: () => recorder.state !== 'idle',
+    onDeviceListChanged: renderDeviceList,
+  });
 
   window.addEventListener('online', pump);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') pump();
   });
   window.addEventListener('beforeunload', (e) => {
-    if (recorder.state === 'recording' || recorder.state === 'paused' || importing) {
+    if (recorder.state !== 'idle' || importing) { // also while the last audio is being saved
       e.preventDefault();
       e.returnValue = '';
     }
@@ -703,10 +520,12 @@ async function init() {
   if (auth.isSignedIn()) {
     $('signin-email').value = auth.email();
     show('record');
+    viewer.warm();
     pump();
   } else {
     $('signin-email').value = auth.email();
     show('signin');
+    library.clear().catch((err) => console.warn('[library]', err)); // nothing may outlive a sign-in
   }
 }
 

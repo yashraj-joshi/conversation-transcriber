@@ -1,0 +1,101 @@
+openapi: 3.0.3
+info:
+  title: Conversation Transcriber API - changes for 005
+  version: 1.3.0
+  description: >
+    Changes to specs/001-record-transcribe-pwa/contracts/api.openapi.yaml, merged into it when this ships.
+    Every route requires `Authorization: Bearer <Cognito ID token>`. Errors use `{ "error": "<message>" }`.
+security:
+  - cognito: []
+components:
+  securitySchemes:
+    cognito: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    Audio:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [available, expired, none] }
+        removesAt: { type: string, format: date-time, nullable: true, description: "Removal date, past or future; null when unknown" }
+    Timing:
+      type: object
+      description: See data-model.md
+      required: [v, durationSeconds, bodyLength, sentences]
+      properties:
+        v: { type: integer, enum: [1] }
+        durationSeconds: { type: number }
+        bodyLength: { type: integer }
+        gaps: { type: array, items: { type: array, items: { type: number } } }
+        sentences:
+          type: array
+          items: { type: array, minItems: 5, maxItems: 5, items: { type: number } }
+          example: [[0, 23, 0.16, 1.1, 0]]
+paths:
+  /uploads:
+    post:
+      summary: Get a presigned POST for one audio part (two optional fields added)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recordingId, index, contentType]
+              properties:
+                recordingId: { type: string, format: uuid }
+                index: { type: integer, minimum: 0, maximum: 35 }
+                contentType: { type: string, example: audio/wav }
+                startedAt: { type: string, format: date-time }
+                tzOffsetMinutes: { type: integer }
+      description: >
+        With both `startedAt` and `tzOffsetMinutes` the part goes to the dated folder. With neither it goes to the
+        old folder. With only one, 400. They must not change during a recording.
+      responses:
+        "200": { description: Unchanged }
+        "400": { description: Invalid input }
+  /recordings/{id}/complete:
+    post:
+      summary: Unchanged request. Uses the dated folder if it has parts, else the old one
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "202": { description: Unchanged }
+        "409": { description: Unchanged (lists missing parts) }
+  /transcript:
+    get:
+      summary: Transcript text, timings and audio state in one response
+      parameters:
+        - { name: key, in: query, required: true, schema: { type: string } }
+        - { name: version, in: query, required: false, schema: { type: string }, description: "The version already saved on the device" }
+      responses:
+        "200":
+          description: If `version` still matches, only `key`, `version` and `notModified` are returned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, version]
+                properties:
+                  key: { type: string }
+                  version: { type: string, description: "Opaque; changes when the text, timings or audio state change" }
+                  notModified: { type: boolean }
+                  text: { type: string }
+                  timing: { nullable: true, allOf: [{ $ref: "#/components/schemas/Timing" }] }
+                  audio: { $ref: "#/components/schemas/Audio" }
+        "404": { description: Deleted or never existed }
+  /transcript/audio:
+    get:
+      summary: Temporary link to play one recording
+      parameters:
+        - { name: key, in: query, required: true, schema: { type: string }, description: "transcripts/… only; trash/… gives 400" }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expiresAt]
+                properties:
+                  url: { type: string, description: "Presigned GET for one file. Supports byte ranges" }
+                  expiresAt: { type: string, format: date-time, description: "At most 1 hour ahead" }
+          description: OK
+        "404": { description: No audio for this transcript }

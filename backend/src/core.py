@@ -37,7 +37,10 @@ _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _TRANSCRIPT_KEY_RE = re.compile(
     r"^transcripts/(\d{4}-\d{2})/(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})_([0-9a-f]{8})\.txt$"
 )
-_PART_KEY_RE = re.compile(r"^audio/[0-9a-f-]{36}/part-(\d{3})\.(wav|mp3|flac)$")
+_FOLDER = r"(?:\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_)?[0-9a-f]{8}-[0-9a-f-]{27}"  # dated (spec 005) or old name
+_FOLDER_RE = re.compile(rf"^{_FOLDER}$")
+_PART_KEY_RE = re.compile(rf"^audio/{_FOLDER}/part-(\d{{3}})\.(wav|mp3|flac)$")
+_MANIFEST_KEY_RE = re.compile(rf"^audio/({_FOLDER})/manifest\.json$")
 
 
 class ValidationError(ValueError):
@@ -61,8 +64,29 @@ def audio_extension(content_type) -> str:
     return CONTENT_TYPES[base]
 
 
-def part_key(recording_id: str, index: int, ext: str) -> str:
-    return f"audio/{recording_id}/part-{index:03d}.{ext}"
+def recording_folder(recording_id: str, started_at: datetime, tz_offset_minutes: int) -> str:
+    """Folder of a recording: local start date and time, then its id (spec 005 FR-025)."""
+    return f"{local_start(started_at, tz_offset_minutes):%Y-%m-%d_%H-%M-%S}_{recording_id}"
+
+
+def folder_recording_id(folder: str) -> str:
+    """Recording id of a dated or an old (id only) folder name."""
+    if not isinstance(folder, str) or not _FOLDER_RE.match(folder):
+        raise ValidationError("invalid recording folder")
+    return validate_recording_id(folder[-36:])
+
+
+def transcript_folders(transcript: str, recording_id: str) -> list:
+    """Folders that may hold a transcript's audio, best first. No listing needed: the transcript's name has
+    the same date and time as the folder (005 research R9)."""
+    m = _TRANSCRIPT_KEY_RE.match(transcript)
+    if not m:
+        raise ValidationError("invalid transcript key")
+    return [f"{m.group(2)}_{m.group(3)}-{m.group(4)}-{m.group(5)}_{recording_id}", recording_id]
+
+
+def part_key(folder: str, index: int, ext: str) -> str:
+    return f"audio/{folder}/part-{index:03d}.{ext}"
 
 
 def parse_part_key(key: str):
@@ -71,23 +95,35 @@ def parse_part_key(key: str):
     return (int(m.group(1)), m.group(2)) if m else None
 
 
-def manifest_key(recording_id: str) -> str:
-    return f"audio/{recording_id}/manifest.json"
+def manifest_key(folder: str) -> str:
+    return f"audio/{folder}/manifest.json"
+
+
+def joined_audio_key(folder: str) -> str:
+    return f"audio/{folder}/recording.wav"
 
 
 def status_key(recording_id: str) -> str:
     return f"status/{recording_id}.json"
 
 
-def work_key(recording_id: str, index: int) -> str:
-    return f"work/{recording_id}/part-{index:03d}.json"
+def work_key(folder: str, index: int) -> str:
+    return f"work/{folder}/part-{index:03d}.json"
 
 
-def recording_id_from_manifest_key(key: str) -> str:
-    m = re.match(r"^audio/([0-9a-f-]{36})/manifest\.json$", key)
+def folder_from_manifest_key(key: str) -> str:
+    m = _MANIFEST_KEY_RE.match(key)
     if not m:
         raise ValidationError(f"not a manifest key: {key}")
-    return validate_recording_id(m.group(1))
+    folder_recording_id(m.group(1))
+    return m.group(1)
+
+
+def timing_key(transcript: str) -> str:
+    """transcripts/YYYY-MM/x.txt -> timings/YYYY-MM/x.json, also below trash/ (spec 005 FR-013)."""
+    validate_readable_key(transcript)
+    trash, _, name = transcript.rpartition("transcripts/")
+    return f"{trash}timings/{name[:-len('.txt')]}.json"
 
 
 # --- Time ------------------------------------------------------------------------------------------
@@ -151,11 +187,17 @@ def validate_upload_request(body) -> dict:
     index = _int(body.get("index"), "index", 0, MAX_PARTS - 1)
     content_type = body.get("contentType")
     ext = audio_extension(content_type)
+    started, tz = body.get("startedAt"), body.get("tzOffsetMinutes")
+    if (started is None) != (tz is None):
+        raise ValidationError("send startedAt and tzOffsetMinutes together")
+    folder = rid  # app versions before 005
+    if started is not None:
+        folder = recording_folder(rid, parse_started_at(started), _int(tz, "tzOffsetMinutes", -840, 840))
     return {
         "recordingId": rid,
         "index": index,
         "contentType": EXT_CONTENT_TYPE[ext],
-        "key": part_key(rid, index, ext),
+        "key": part_key(folder, index, ext),
     }
 
 
@@ -241,12 +283,15 @@ def validate_manifest(manifest) -> dict:
     if not isinstance(parts, list) or len(parts) != count:
         raise ValidationError("parts must list exactly partCount entries")
     ordered = sorted(parts, key=lambda p: p.get("index", -1))
+    folder = None
     for expected, part in enumerate(ordered):
         parsed = parse_part_key(part.get("key", ""))
         if part.get("index") != expected or not parsed or parsed[0] != expected:
             raise ValidationError(f"part {expected} is missing or malformed")
-        if not part["key"].startswith(f"audio/{rid}/"):
+        part_folder = part["key"].split("/")[1]
+        if folder_recording_id(part_folder) != rid or part_folder != (folder or part_folder):
             raise ValidationError("part key does not belong to this recording")
+        folder = part_folder
     return {
         "recordingId": rid,
         "startedAt": started,
@@ -285,7 +330,8 @@ def parse_vocabulary(text: str):
 # --- OpenRouter request / response (plan R1, R7) ---------------------------------------------------
 
 def build_transcription_request(model: str, audio_b64: str, audio_format: str, keyterms, data_collection,
-                                diarize: bool = False, keyterms_field: bool = True):
+                                diarize: bool = False, keyterms_field: bool = True,
+                                word_times: bool = False):
     """OpenRouter STT request. The vocabulary goes out twice: as OpenRouter's generic `keyterms` (unless
     the model is known to reject that field) and as Azure's native `phraseList`. Provider options are only
     forwarded to the provider that serves the request, so the second form is harmless elsewhere."""
@@ -306,9 +352,10 @@ def build_transcription_request(model: str, audio_b64: str, audio_format: str, k
         azure["phraseList"] = {"phrases": list(keyterms)}
     if diarize:
         payload["diarize"] = True
-        payload["response_format"] = "verbose_json"
-        payload["timestamp_granularities"] = ["segment"]
         azure["diarization"] = {"enabled": True}
+    if diarize or word_times:
+        payload["response_format"] = "verbose_json"
+        payload["timestamp_granularities"] = ["segment", "word"] if word_times else ["segment"]
     if azure:
         provider["options"] = {"azure": azure}
     if provider:
@@ -345,9 +392,31 @@ def drop_vocabulary(payload: dict) -> dict:
 
 def drop_diarization(payload: dict) -> dict:
     """The same request without speaker labels (fallback when the provider rejects them)."""
-    p = _without(payload, top_keys=("diarize", "timestamp_granularities"), azure_keys=("diarization",))
+    p = _without(payload, top_keys=("diarize",), azure_keys=("diarization",))
+    return p if asks_word_times(p) else _plain_json(p)
+
+
+def _plain_json(payload: dict) -> dict:
+    p = _without(payload, top_keys=("timestamp_granularities",))
     p["response_format"] = "json"
     return p
+
+
+def asks_word_times(payload: dict) -> bool:
+    return "word" in payload.get("timestamp_granularities", ())
+
+
+def drop_word_times(payload: dict) -> dict:
+    """The same request without word times (spec 005 FR-013: they never cost the transcript)."""
+    if not payload.get("diarize"):
+        return _plain_json(payload)
+    p = _without(payload)
+    p["timestamp_granularities"] = ["segment"]
+    return p
+
+
+def rejects_word_times(message: str) -> bool:
+    return bool(re.search(r"verbose_json|timestamp|granularit|response_format", message or "", re.I))
 
 
 def rejects_keyterms_field(message: str) -> bool:
@@ -387,6 +456,22 @@ def compact_segments(segments):
     return out
 
 
+def compact_words(words):
+    """Word times as [text, start, end] or [text, start, end, speaker] (spec 005 FR-012)."""
+    out = []
+    for w in words or []:
+        if not isinstance(w, dict):
+            continue
+        text = " ".join(str(w.get("word") or w.get("text") or "").split())
+        start, end = w.get("start"), w.get("end")
+        if not text or isinstance(start, bool) or not isinstance(start, (int, float)):
+            continue
+        end = end if isinstance(end, (int, float)) and end >= start else start
+        speaker = speaker_name(w)
+        out.append([text, round(float(start), 3), round(float(end), 3)] + ([speaker] if speaker else []))
+    return out
+
+
 def speaker_turns(segments, offset_seconds: float):
     """Merge consecutive same-speaker segments. Returns [(start_seconds, speaker, text)], or None when the
     model returned no speaker information."""
@@ -403,10 +488,10 @@ def speaker_turns(segments, offset_seconds: float):
     return turns
 
 
-def part_body(result: dict, part_index: int) -> str:
+def part_body(result: dict, offset_seconds: float) -> str:
     """Text for one part: speaker-labelled turns with recording-relative timestamps when available,
-    otherwise the plain text."""
-    turns = speaker_turns(result.get("segments"), part_index * PART_SECONDS)
+    otherwise the plain text. `offset_seconds` is where the part starts in the recording."""
+    turns = speaker_turns(result.get("segments"), offset_seconds)
     if not turns:
         return (result.get("text") or "").strip()
     return "\n\n".join(f"[{format_duration(start)}] {speaker}: {text}" for start, speaker, text in turns)
@@ -547,6 +632,13 @@ def validate_readable_key(value) -> str:
     if isinstance(value, str) and value.startswith(TRASH_PREFIX):
         return validate_trash_key(value)
     return validate_transcript_key(value)
+
+
+def audio_removal_date(stored_at: datetime, retention_days: int) -> datetime:
+    """When S3 removes an object: retention after it was stored, at the next midnight UTC."""
+    due = stored_at.astimezone(timezone.utc) + timedelta(days=retention_days)
+    midnight = due.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight if due == midnight else midnight + timedelta(days=1)
 
 
 def purge_date(deleted_at: datetime) -> datetime:
