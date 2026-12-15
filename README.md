@@ -491,3 +491,7 @@ The project is built spec first, with [Spec Kit](https://github.com/github/spec-
 - [005 playback, search and fast opening](specs/005-audio-playback-sync/spec.md)
 - [Recording safety review](docs/2026-12-15-recording-safety-review.md): 13 ways a recording could fail, and what was fixed
 - [Working rules](docs/self-improvement.md) and [how they improve](docs/recursive-self-improvement.md)
+
+## License
+
+[MIT](LICENSE). You can use, change and share this project, as long as you keep the license notice. It comes with no warranty.
